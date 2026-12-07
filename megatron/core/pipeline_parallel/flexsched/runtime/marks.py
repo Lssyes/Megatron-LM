@@ -1,0 +1,229 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""NVTX range 的**名字**：让 nsys 的轨迹能读成流水线图。
+
+裸 nsys 轨迹只看得见一堆 kernel，看不出哪个块是哪个微批的前向还是反向。本模块补的就是那个
+差距：给执行器的每一段活一个**机器可解析**的名字，于是一次 profile 的结果能和调度计划 join
+起来，叠在预测图上。
+
+**本模块只管名字。** 真正的 push/pop 用的是**上游自带的那一套**
+（`megatron.core.utils.nvtx_range_push` / `nvtx_range_pop`，在 `executor.py` 里调），**不是**
+`torch.cuda.nvtx` 直接调，也**没有我们自己的开关**——为什么见第 5 节。
+
+**纯 Python，不依赖 torch**，所以名字这一半（也就是监工的解析器唯一依赖的那一半）本机完全
+测得到。
+
+## 一、名字的格式（**这是契约**）
+
+每个 range 的名字**恰好三段**，`/` 分隔，全 ASCII，无空格：
+
+    <op>/s<stage>/mb<mb>
+
+* ``<op>``：下面十个之一，只含 ``A-Z`` 和 ``_``；
+* ``s<stage>``：字母 ``s`` 紧跟 stage 号，十进制、无前导零、非负（``s0``、``s7``）；
+* ``mb<mb>``：字母 ``mb`` 紧跟微批号，同样十进制、无前导零、非负（``mb0``、``mb13``）。
+
+解析就是 ``op, s, mb = name.split("/")``，再 ``int(s[1:])``、``int(mb[2:])``。段数固定三段。
+
+========================  ==================================  ===================  ==========
+op                        包住哪一段                            join 到计划里的        预期时长
+========================  ==================================  ===================  ==========
+``F``                     ``forward_step``                    ``OpType.F``          ``cost_f``
+``BW``                    ``backward_step``                   ``OpType.BW``         ``cost_b``
+``POST_SEND_ACT``         ``post_send``（``isend`` 那一次调用）  ``SEND_ACT``          ≈0
+``POST_SEND_GRAD``        同上                                 ``SEND_GRAD``         ≈0
+``POST_RECV_ACT``         ``post_recv``（``irecv`` 那一次调用）  ``RECV_ACT``          ≈0
+``POST_RECV_GRAD``        同上                                 ``RECV_GRAD``         ≈0
+``WAIT_RECV_ACT``         消费前等那个 recv handle              ``RECV_ACT``→``F``    **链路代价**
+``WAIT_RECV_GRAD``        同上                                 ``RECV_GRAD``→``BW``  **链路代价**
+``WAIT_SEND_ACT``         释放激活前等 send handle              ``SEND_ACT``          小
+``WAIT_SEND_GRAD``        收尾时等发梯度的 handle               ``SEND_GRAD``         小
+========================  ==================================  ===================  ==========
+
+``WAIT_RECV_*`` **单独成一个 range，没有折进消费者的计算 range 里**：预测图里那条斜箭头的
+水平跨度对应的就是它，折进去叠图就没有可对的东西。
+
+**为什么比卡 008 那张表多四个名字**（卡上列的是 ``POST_SEND`` / ``POST_RECV`` /
+``WAIT_RECV`` / ``WAIT_SEND`` 四个）：一个 ``(stage, mb)`` 上**收发各有两次**——激活和梯度。
+于是 ``WAIT_RECV/s1/mb3`` 这个名字在一个 iteration 里会出现**两次**（等激活、等梯度），
+**join 到计划上就是二义的**；只能靠时间先后猜，而时间先后正是我们要测的东西，不能拿它当
+输入。所以把"激活还是梯度"写进 op 名。**那四个前缀没动**，``name.startswith("WAIT_RECV")``
+照样好用。
+
+**和上游的 range 不会撞**：上游 `nvtx_range_push` 不给 ``msg`` 时用的是**点分**的函数路径
+（``megatron.core.ssm...gdn.forward``，见 ``megatron/core/utils.py:3016-3033``），不含 ``/``。
+按 ``"/" in name`` 就能把本包的 range 挑出来。
+
+## 二、这些边界哪里**不准**（故意的）
+
+**一处同步都不做**：没有 ``torch.cuda.synchronize()``、没有 ``event.synchronize()``、没有任何
+为了"让边界准"而等的东西。NVTX 的 push/pop 是主机侧的，本来就不该等 GPU。理由是加一次同步
+就会把非阻塞改造（12.1a、12.2）的效果整个抹掉，然后 nsys 画出一条漂亮的、完全错的流水线。
+**宁要一张边界粗糙但诚实的图。** 代价就是下面这几条，读图时必须知道：
+
+1. **这些 range 量的是"主机在这一段里忙什么"，不是"GPU 在这一段里算什么"。** ``F/s0/mb3``
+   的跨度是**发起**那些 kernel 的时间，不是它们在 GPU 上执行的时间。CUDA 的 launch 是异步
+   的，主机可以跑在 GPU 前面（队列满了才被顶住）。要读"GPU 真正在算什么"，看 nsys 里
+   device 那几行落在哪个 range 之内，别把 range 本身当 kernel 的时长。
+2. **``WAIT_RECV_*`` ≈ 0 有两个完全不同的原因，光看这个 range 分不出来。**
+
+   * ① 链路真的快：H20 上通信只占一个 iteration 的 0.78%（``c/(f+b) = 0.011``）——**这是我们
+     预先分析出来的结论**，所以 H20 上 ``WAIT_RECV_*`` 几乎为零是预期结果，不是打错了；
+   * ② NCCL 的 ``Work.wait()`` 在 CUDA 张量上**可能根本不等字节落地**，只是在流上记一次
+     依赖就返回（是否真的阻塞主机取决于 NCCL 的 blocking-wait 配置）。
+
+   **所以不要把 ``WAIT_RECV_* ≈ 0`` 直接读成"链路没有代价"**——那就是"漂亮但错"的那张图。
+   要分开这两种，得和 device 时间线上的 NCCL kernel 对一眼：原因 ② 下链路代价会表现为
+   **device 上 kernel 之间的空档**，而它不落在任何 range 里。**这一条等真机确认。**
+3. ``POST_*`` ≈ 0 是构造上的：它只包住 ``isend`` / ``irecv`` 那一次调用本身（12.3c：通信节点
+   时长 0）。它不为零才是出事了（说明 post 被阻塞了）。
+4. **嵌套只有一层**：本包从不在自己的一个 range 里再开一个，所以 nsys 里本包的 range 不会
+   互套（上游的 range 会套在外层，那是另一回事）。
+
+## 三、这一层的保障只有两条路
+
+* **本机测得到的**：``range_name`` 的格式（监工的解析器只依赖它，3.17：格式是载重的，所以
+  必须有断言钉着，**不能只写在 docstring 里**）；以及"名字是构建动作串时就算好的、执行路上
+  不做字符串格式化"和"我们调的是上游那个 helper 而不是 ``torch.cuda.nvtx``"——这两条都是关于
+  **代码路径**的断言，在 `tests/test_marks.py` 里按文本查。
+* **只有真机才验得到的**：nsys 真的把这些 range 记下来、时间戳落在哪、第 2 节那三条"不准"
+  到底有多不准。
+
+除此之外没有第三条路。**不要为了"本机能测"去假冒 nsys 或 NCCL。**
+
+## 四、名字在**构建动作串时**就算好
+
+执行路上只是读一个字段（`Action.nvtx_work_name` / `nvtx_wait_name`），**不做字符串格式化**。
+名字只依赖 ``(op, stage, mb)``，而这三个在计划里是静态的，所以这件事办得到。
+
+但有一个细节：**`build_stage_program` 是每个 iteration 都调一次的**（`executor` 每一步都重建
+一次 program），所以"构建时算好"并不等于"一个进程只算一次"。因此本模块留了
+`pinned_range_name`：它把算过的名字存进一个进程级的 dict，**第一个 iteration 之后就只是查字典**
+——formatting 一个进程只做一轮。上限是 10 × 本 rank 的微批数（比如 10 × 128），很小。
+
+顺带：同样的 ``(op, stage, mb)`` 每次返回**同一个字符串对象**。上游
+（``megatron/core/utils.py:2999-3004``）写明 range 名字的字符串对象若被 GC，**CUDA graph 下
+nsys 会崩**，它自己也为此留了一个消息池；我们这个池让它拿到的本来就是同一个对象。
+
+## 五、为什么用上游那两个 helper，而不是自己造一个开关
+
+（这一节是 2026-12-07 监工改口径之后的结论，原来的做法是自己判开关 + 直接调
+``torch.cuda.nvtx``。）
+
+**只能有一个开关。** 上游 `nvtx_range_push` / `nvtx_range_pop`（``core/utils.py:3030-3084``）
+自己查 ``_nvtx_enabled``，而那个标记由 ``configure_nvtx_profiling()`` 控制，
+``training.py:4870`` 这样调它：
+
+```python
+if iteration == cfg.profiling.profile_step_start and cfg.profiling.nvtx_ranges:
+    configure_nvtx_profiling(True)
+```
+
+于是 ``--profile --nvtx-ranges --profile-step-start N`` **把本包的 range 和上游的在同一刻
+打开**。再自己造一个开关的世界里，用户会设了一个忘了另一个——而**忘了我们那个的症状是
+"图是空的"，忘了上游那个的症状是"根本没进 profile 窗口"**，两种都长得像"profile 失败了"。
+
+白拿的还有三样：
+
+1. **"关掉时零成本"上游已经实现了**（它第一行就是 ``if not _nvtx_enabled: return``）；
+2. **pop 时的一致性跟踪**：传 ``msg=`` 给 `nvtx_range_pop`，它会和自己栈顶的那个对一遍，
+   不一致当场报错——漏一次 pop 会让之后所有 range 的嵌套都错，而那种错不报的话只会表现成
+   "图很怪"。所以本包**push 和 pop 都传同一个 msg**；
+3. **圈哪几个 iteration 的机制**：``profile_step_start`` / ``profile_step_end`` /
+   ``profile_ranks``，以及在 ``profile_step_start`` 处调 ``cudaProfilerStart()``——所以
+   ``nsys --capture-range=cudaProfilerApi`` 直接可用。**本包一行都不用加。**
+
+**那两个开关只在 iteration 之间翻。** 开在训练主循环里 ``train_step`` 之前
+（``training.py:4870``），关在 ``post_training_step_callbacks`` 里（``training.py:4325``），
+两处都不在一次前向反向之内。所以本包的 push/pop 对**不会被开关从中间切开**——真被切开的话
+上游那个一致性跟踪会在下一次 pop 报错（那是上游自己所有调用点共有的性质，不是本包引入的）。
+"""
+
+from __future__ import annotations
+
+from typing import Dict, Tuple
+
+#: 前向计算，包住 `forward_step`。
+F = "F"
+#: 反向计算，包住 `backward_step`。
+BW = "BW"
+#: `isend` 激活那一次调用本身。
+POST_SEND_ACT = "POST_SEND_ACT"
+#: `isend` 梯度那一次调用本身。
+POST_SEND_GRAD = "POST_SEND_GRAD"
+#: `irecv` 激活那一次调用本身。
+POST_RECV_ACT = "POST_RECV_ACT"
+#: `irecv` 梯度那一次调用本身。
+POST_RECV_GRAD = "POST_RECV_GRAD"
+#: 前向之前等收激活那个 handle——**链路代价在这里**。
+WAIT_RECV_ACT = "WAIT_RECV_ACT"
+#: 反向之前等收梯度那个 handle——**链路代价在这里**。
+WAIT_RECV_GRAD = "WAIT_RECV_GRAD"
+#: deallocate 之前等发激活那个 handle（12.2）。
+WAIT_SEND_ACT = "WAIT_SEND_ACT"
+#: 收尾时等发梯度那个 handle。
+WAIT_SEND_GRAD = "WAIT_SEND_GRAD"
+
+#: 全部十个 op 名。`range_name` 只认这些，**写错一个字母会当场报错**，不会悄悄产出一个解析
+#: 器认不出来的名字。
+RANGE_OPS: Tuple[str, ...] = (
+    F,
+    BW,
+    POST_SEND_ACT,
+    POST_SEND_GRAD,
+    POST_RECV_ACT,
+    POST_RECV_GRAD,
+    WAIT_RECV_ACT,
+    WAIT_RECV_GRAD,
+    WAIT_SEND_ACT,
+    WAIT_SEND_GRAD,
+)
+
+
+def range_name(op: str, stage: int, mb: int) -> str:
+    """``(op, stage, mb)`` → range 的名字。**监工的解析器唯一依赖的就是这个函数。**
+
+    格式见本模块 docstring 第 1 节：``<op>/s<stage>/mb<mb>``，恰好三段。
+
+    >>> range_name(F, 0, 3)
+    'F/s0/mb3'
+    >>> range_name(WAIT_RECV_ACT, 1, 13)
+    'WAIT_RECV_ACT/s1/mb13'
+
+    三种输入当场报错，因为它们都会产出一个解析器读不出来的名字：op 不在 `RANGE_OPS` 里、
+    `stage` / `mb` 不是 `int`、`stage` / `mb` 是负数。``bool`` 也按"不是 int"拒绝——
+    ``isinstance(True, int)`` 为真，不单独挡的话 ``range_name(F, True, 0)`` 会产出
+    ``'F/s1/mb0'``，那是个**看着对**的名字。
+    """
+    if op not in RANGE_OPS:
+        raise ValueError(f"没有这个 range op：{op!r}。只认 {list(RANGE_OPS)}")
+    for label, value in (("stage", stage), ("mb", mb)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(
+                f"{label} 必须是 int，拿到 {type(value).__name__}（{value!r}）："
+                f"名字里那一段要是十进制整数，解析器按 int() 读"
+            )
+        if value < 0:
+            raise ValueError(f"{label} 不能是负数，拿到 {value}")
+    return f"{op}/s{stage}/mb{mb}"
+
+
+#: 进程级的名字池，见本模块 docstring 第 4 节。
+_PINNED: Dict[Tuple[str, int, int], str] = {}
+
+
+def pinned_range_name(op: str, stage: int, mb: int) -> str:
+    """`range_name` 的结果，并且把那个字符串对象留在进程里。
+
+    用它而不是直接用 `range_name`：`build_stage_program` 每个 iteration 都跑一次，所以直接算
+    就是每个 iteration 重新格式化一遍所有名字。走这个池，**formatting 一个进程只做一轮**，
+    之后都是查字典。
+
+    附带的保证：同样的 ``(op, stage, mb)`` 每次返回**同一个对象**（不只是相等的两个字符串）。
+    """
+    key = (op, stage, mb)
+    name = _PINNED.get(key)
+    if name is None:
+        name = range_name(op, stage, mb)
+        _PINNED[key] = name
+    return name

@@ -12,6 +12,11 @@
 
 **不要在这里加 `if`。** 看到需要按调度形态分支的地方，说明 `program.py` 少算了一样东西，
 该去那边补——那边本机测得到，这里测不到。
+
+NVTX 标记（卡 008）也照这个分法：**名字全在 `program.py` 算好**（存在动作上），本文件只负责
+把它交给上游那两个 helper。**本包没有自己的开关**——开关是上游的 `_nvtx_enabled`，所以
+`--profile --nvtx-ranges --profile-step-start N` 把本包的 range 和上游的在同一刻打开。名字的
+格式、这些 range 的边界"不准在哪"、以及为什么不自己造开关，见 `marks.py` 的 docstring。
 """
 
 from __future__ import annotations
@@ -32,9 +37,9 @@ from megatron.core.pipeline_parallel.schedules import (
     forward_step,
     get_tensor_shapes,
 )
-from megatron.core.utils import get_model_config
+from megatron.core.utils import get_model_config, nvtx_range_pop, nvtx_range_push
 
-from . import dispatch
+from . import dispatch, marks
 from .buffers import MicrobatchBuffers, Slot
 from .transport import P2PTransport, refuse_variable_seq_lengths
 from .program import ActionKind, build_stage_program
@@ -43,6 +48,46 @@ try:  # pragma: no cover - 真机才有
     from megatron.core.cuda_graphs import create_cudagraphs
 except ImportError:  # pragma: no cover
     create_cudagraphs = None
+
+
+#: 收尾那一圈等 send handle 时，每个槽位对应哪个 range op。收尾那一圈不在动作串里（它兜的是
+#: "没有别的等待点"的那些 handle），所以它的名字只能在那里取，取法是查 `marks` 的名字池
+#: （第一个 iteration 之后就只是查字典，见 `marks` docstring 第 4 节）。
+_TAIL_WAIT_OPS = {
+    Slot.SEND_GRAD_HANDLE: marks.WAIT_SEND_GRAD,
+    Slot.SEND_ACT_HANDLE: marks.WAIT_SEND_ACT,
+}
+
+
+@contextlib.contextmanager
+def _nvtx_range(name: str):
+    """把一个 NVTX range 包在一段代码外面，用的是**上游那两个 helper**。
+
+    **不要改成直接调 `torch.cuda.nvtx`。** 上游那两个自己查 `_nvtx_enabled`（关掉时第一行就
+    返回），而那个标记由 `configure_nvtx_profiling()` 和上游的 profile 步窗控制。直接调 torch
+    就绕开了那个开关，于是本包会多出第二个开关——用户设了一个忘了另一个，而两种症状都长得像
+    "profile 失败了"。详见 `marks.py` docstring 第 5 节。
+
+    `msg` 两头都传同一个：`nvtx_range_pop` 拿它和自己栈顶的那个对一遍，不一致当场报错。漏一次
+    pop 会让之后所有 range 的嵌套都错，而那种错不报的话只表现成"图很怪"。
+
+    `name` 是 `None` 时**当场报错**，不往下走：上游 `nvtx_range_push(msg=None)` 会去做帧检查、
+    产出 `...executor.forward_backward_flexsched` 这种名字——**一个解析器认不出来的名字，而且
+    不报错**。那正是"静默打错标记"。
+
+    **这里一处同步都没有**：`yield` 回来就 pop，不等 GPU。边界因此是粗的，粗在哪见 `marks.py`
+    docstring 第 2 节。
+    """
+    if name is None:
+        raise AssertionError(
+            "NVTX range 的名字是 None：动作串里这条动作没算出名字，而 `nvtx_range_push(msg=None)` "
+            "会悄悄按调用栈编一个名字出来。名字该在 `program.build_stage_program` 里算好"
+        )
+    nvtx_range_push(msg=name)
+    try:
+        yield
+    finally:
+        nvtx_range_pop(msg=name)
 
 
 def forward_backward_flexsched(
@@ -153,70 +198,98 @@ def forward_backward_flexsched(
 
     # 坑 1 的热身要在**任何真实通信之前**，而且所有 rank 顺序一致。它自己用一个元素的
     # 张量，不需要真实形状。
+    #
+    # **这一句每个进程只真跑一次**：`_build_transport` 缓存了实例，而 `bootstrap()` 在同一个
+    # 实例上第二次调是空操作。原来每步都真跑一次，那在慢链路上会给每个 iteration 加约 23 ms
+    # 的常数，而那个常数 δ=2 和 δ=3 两边都加——**一个会静默通过 12.7 全部检查的系统性低估**。
+    # 详见 `_build_transport` 的 docstring。
     transport.bootstrap()
 
     buffers = MicrobatchBuffers()
     forward_data_store: list = []
     total_num_tokens = torch.zeros([], dtype=torch.int, device="cuda")
 
+    # 下面每一处 `with _nvtx_range(action.nvtx_*_name):` 就是"给这一段包一个 NVTX range"。
+    # 名字在 `program.py` 里就算好了，这里只是读一个字段——**执行路上不做字符串格式化**。
+    # 开关是上游的（`_nvtx_enabled`），本包没有自己的；关掉时上游那两个 helper 第一行就返回。
+    #
+    # 特别注意 `WAIT_RECV_*` / `WAIT_SEND_*`：range 里**只有 `handle.wait()` 这一句**，
+    # **没有折进消费者的计算 range**（卡 008 的重点——预测图里那条斜箭头的水平跨度对应的就是
+    # 它）。取 handle 的那次 `buffers.take(...)` 也特意放在 `with` 外面。
     for action in program.actions:
         if action.kind is ActionKind.RECV_FORWARD:
             # 12.1a：逐个 post，立刻返回。等它是 FORWARD 的事（12.1 第三条语义）。
-            handle, buffer = transport.post_recv(recv_tensor_shapes[0], from_next=False)
+            with _nvtx_range(action.nvtx_work_name):
+                handle, buffer = transport.post_recv(
+                    recv_tensor_shapes[0], from_next=False
+                )
             buffers.put(Slot.INPUT, action.mb, buffer)
             buffers.put(Slot.RECV_ACT_HANDLE, action.mb, handle)
 
         elif action.kind is ActionKind.RECV_BACKWARD:
-            handle, buffer = transport.post_recv(send_tensor_shapes[0], from_next=True)
+            with _nvtx_range(action.nvtx_work_name):
+                handle, buffer = transport.post_recv(
+                    send_tensor_shapes[0], from_next=True
+                )
             buffers.put(Slot.OUTPUT_GRAD, action.mb, buffer)
             buffers.put(Slot.RECV_GRAD_HANDLE, action.mb, handle)
 
         elif action.kind is ActionKind.SEND_FORWARD:
             # 用 peek：这块张量反向还要用，而且它的 isend handle 要等到之后才敢放。
-            handle = transport.post_send(buffers.peek(Slot.OUTPUT, action.mb), to_next=True)
+            with _nvtx_range(action.nvtx_work_name):
+                handle = transport.post_send(
+                    buffers.peek(Slot.OUTPUT, action.mb), to_next=True
+                )
             buffers.put(Slot.SEND_ACT_HANDLE, action.mb, handle)
 
         elif action.kind is ActionKind.SEND_BACKWARD:
             # 同样 peek：handle 还没等到，那块梯度得活着。
-            handle = transport.post_send(
-                buffers.peek(Slot.INPUT_GRAD, action.mb), to_next=False
-            )
+            with _nvtx_range(action.nvtx_work_name):
+                handle = transport.post_send(
+                    buffers.peek(Slot.INPUT_GRAD, action.mb), to_next=False
+                )
             buffers.put(Slot.SEND_GRAD_HANDLE, action.mb, handle)
 
         elif action.kind is ActionKind.FORWARD:
             if program.receives_activations:
                 # 12.1 第三条语义：消费某个 recv 的计算节点**先等那个 recv 的 handle**。
                 # 这是非阻塞模型里唯一的等待点之一，也是死锁退化成依赖环的原因。
-                buffers.take(Slot.RECV_ACT_HANDLE, action.mb).wait()
+                recv_handle = buffers.take(Slot.RECV_ACT_HANDLE, action.mb)
+                with _nvtx_range(action.nvtx_wait_name):
+                    recv_handle.wait()
                 input_tensor = buffers.take(Slot.INPUT, action.mb)
             else:
                 input_tensor = None
-            output_tensor, num_tokens = forward_step(
-                forward_step_func,
-                data_iterator,
-                model,
-                num_microbatches,
-                input_tensor,
-                forward_data_store,
-                config,
-                cp_group_size=cp_size,
-                collect_non_loss_data=collect_non_loss_data,
-                # 五件事之 4：部分重计算的窗口，从计划的实际在飞深度导出。
-                checkpoint_activations_microbatch=program.checkpoint_activations_microbatch(
-                    action.mb, config.num_microbatches_with_partial_activation_checkpoints
-                ),
-                # 五件事之 3：哪个微批算这个 chunk 的第一个。算错会静默用上 stale 的量化
-                # 权重，而且 bf16 下梯度比较可能看不出来。
-                is_first_microbatch=check_first_val_step(
-                    first_val_step,
-                    forward_only,
-                    action.mb == program.first_forward_mb,
-                    is_first_fwd_bwd_per_step,
-                ),
-                current_microbatch=action.mb,
-                vp_stage=None,
-                is_last_stage=p2p_communicator.is_pp_last_stage,
-            )
+            with _nvtx_range(action.nvtx_work_name):
+                output_tensor, num_tokens = forward_step(
+                    forward_step_func,
+                    data_iterator,
+                    model,
+                    num_microbatches,
+                    input_tensor,
+                    forward_data_store,
+                    config,
+                    cp_group_size=cp_size,
+                    collect_non_loss_data=collect_non_loss_data,
+                    # 五件事之 4：部分重计算的窗口，从计划的实际在飞深度导出。
+                    checkpoint_activations_microbatch=(
+                        program.checkpoint_activations_microbatch(
+                            action.mb,
+                            config.num_microbatches_with_partial_activation_checkpoints,
+                        )
+                    ),
+                    # 五件事之 3：哪个微批算这个 chunk 的第一个。算错会静默用上 stale 的量化
+                    # 权重，而且 bf16 下梯度比较可能看不出来。
+                    is_first_microbatch=check_first_val_step(
+                        first_val_step,
+                        forward_only,
+                        action.mb == program.first_forward_mb,
+                        is_first_fwd_bwd_per_step,
+                    ),
+                    current_microbatch=action.mb,
+                    vp_stage=None,
+                    is_last_stage=p2p_communicator.is_pp_last_stage,
+                )
             total_num_tokens += num_tokens
             # 反向还要用，所以这里存两份用途：发给下游、以及反向。
             buffers.put(Slot.OUTPUT, action.mb, output_tensor)
@@ -234,7 +307,9 @@ def forward_backward_flexsched(
             # use-after-free。zero-bubble 把 send handle 丢掉又照样 deallocate，它为什么没炸
             # 我们没有证据——**没有证据的安全不是安全**。
             if buffers.holds(Slot.SEND_ACT_HANDLE, action.mb):
-                buffers.take(Slot.SEND_ACT_HANDLE, action.mb).wait()
+                send_handle = buffers.take(Slot.SEND_ACT_HANDLE, action.mb)
+                with _nvtx_range(action.nvtx_wait_name):
+                    send_handle.wait()
             deallocate_output_tensor(
                 buffers.peek(Slot.OUTPUT, action.mb), config.deallocate_pipeline_outputs
             )
@@ -247,16 +322,21 @@ def forward_backward_flexsched(
         elif action.kind is ActionKind.BACKWARD:
             if program.receives_gradients:
                 # 同 12.1 第三条语义：反向是收梯度那个 recv 的消费点。
-                buffers.take(Slot.RECV_GRAD_HANDLE, action.mb).wait()
+                grad_handle = buffers.take(Slot.RECV_GRAD_HANDLE, action.mb)
+                with _nvtx_range(action.nvtx_wait_name):
+                    grad_handle.wait()
                 output_tensor_grad = buffers.take(Slot.OUTPUT_GRAD, action.mb)
             else:
                 output_tensor_grad = None
-            input_tensor_grad = backward_step(
-                buffers.take(Slot.INPUT, action.mb) if program.receives_activations else None,
-                buffers.take(Slot.OUTPUT, action.mb),
-                output_tensor_grad,
-                config,
-            )
+            with _nvtx_range(action.nvtx_work_name):
+                input_tensor_grad = backward_step(
+                    buffers.take(Slot.INPUT, action.mb)
+                    if program.receives_activations
+                    else None,
+                    buffers.take(Slot.OUTPUT, action.mb),
+                    output_tensor_grad,
+                    config,
+                )
             _work_around_autograd_leak()
             if program.sends_gradients:
                 buffers.put(Slot.INPUT_GRAD, action.mb, input_tensor_grad)
@@ -268,7 +348,11 @@ def forward_backward_flexsched(
     # deallocate 点等过了，这里兜的是发梯度那些——它们发完就没有别的等待点了。
     for slot in (Slot.SEND_GRAD_HANDLE, Slot.SEND_ACT_HANDLE):
         for mb in buffers.microbatches(slot):
-            buffers.take(slot, mb).wait()
+            tail_handle = buffers.take(slot, mb)
+            with _nvtx_range(
+                marks.pinned_range_name(_TAIL_WAIT_OPS[slot], program.stage, mb)
+            ):
+                tail_handle.wait()
             if slot is Slot.SEND_GRAD_HANDLE and buffers.holds(Slot.INPUT_GRAD, mb):
                 # handle 等到了，这块梯度才可以不要了。
                 buffers.take(Slot.INPUT_GRAD, mb)
@@ -335,8 +419,9 @@ def _refuse_unsupported(config) -> None:
         )
     # 关于三个死锁坑里第 1 个（NCCL communicator 不一致）：**不再和 config.batch_p2p_comm
     # 有关**。卡 004 那一版走上游 `_communicate`，于是要靠那个 config 为真才保证所有 rank
-    # 都走 `batch_isend_irecv`。现在本包自己那层传输**无条件只用 `batch_isend_irecv`**
-    # （`transport.post`），粒度对所有 rank 一致是构造上的，不依赖任何 config。
+    # 都走 `batch_isend_irecv`。现在本包自己那层传输**全程逐个 isend/irecv**（12.1a，
+    # `transport.post_send` / `post_recv`，连 `bootstrap` 也是），粒度对所有 rank 一致是构造
+    # 上的，不依赖任何 config，而那个坑的成因"混用两种粒度"根本不存在。
     # 剩下的那半——"第一次建 communicator 的顺序"——由 `transport.bootstrap` 付（12.5 第二笔账）。
 
 
@@ -441,8 +526,31 @@ def _tensor_shapes(
     return recv_tensor_shapes, send_tensor_shapes
 
 
+#: 传输层**一个进程只建一个**（只要那五样输入没变）。单条，不是字典：第一版一个进程只有一个
+#: 流水线进程组，而单条让"什么时候会重建"这件事一眼看得完。真出现两个组交替的情形，它会每次
+#: 重建并重新热身——**那是对的，只是不快**，而且在日志里看得见。
+_TRANSPORT_CACHE: dict = {"key": None, "transport": None}
+
+
+def _can_reuse(key, pp_group, prev_rank, next_rank, dtype, device) -> bool:
+    """缓存里那个传输层还能不能用。
+
+    **进程组按身份比（`is`），别的按相等比（`==`）。** 两条理由：
+
+    1. 进程组被销毁再按同样的拓扑重建之后，**新的那个必须算"不一样"**——里面的 NCCL
+       communicator 已经是另一个了，拿旧的去收发就是朝一个销毁了的组发，症状是挂住，
+       和我们花了两卡消灭的那种死锁长得一模一样；
+    2. `torch.distributed.ProcessGroup` 到底有没有定义 `__eq__`，**我们没有证据**（本机没有
+       torch，查不了）。没定义时 `==` 就退化成身份比，和 `is` 同义；定义了的话它很可能按
+       拓扑或名字比，那正好是第 1 条要拒绝的。**所以无论哪种情况 `is` 都是对的那个。**
+    """
+    if key is None:
+        return False
+    return key[0] is pp_group and key[1:] == (prev_rank, next_rank, dtype, device)
+
+
 def _build_transport(config, p2p_communicator) -> P2PTransport:
-    """建自己那层传输。
+    """建自己那层传输，**每个进程只建一次**。
 
     **边界上的对端必须显式置空。** 上游 `P2PCommunicator` 的 `prev_rank` / `next_rank` 是按
     进程组内的序号**取模**算的（`p2p_communication.py:163-167`），所以首段的 `prev_rank` 会
@@ -450,10 +558,53 @@ def _build_transport(config, p2p_communicator) -> P2PTransport:
     `is_first_stage` / `is_last_stage` 两个布尔参数来跳过那一侧；我们这层不收那种布尔，而是
     **把不存在的那一侧置成 `None`**，于是计划若真给首段排了一个"从 prev 收"，`post` 会当场
     报错，而不是去和绕回来的那个 rank 互等。
+
+    ## 为什么要缓存（2026-12-07 的裁决）
+
+    原来这里**每个 iteration 新建一个实例**，于是 `transport.bootstrap()` 的那个
+    `_bootstrapped` 标记每步都是 `False`，**每个 iteration 开头都真跑一次一元素的阻塞往返**。
+    NVLink 上 0.27 ms 无所谓，但在加了时延的那条链路上约 23 ms，而且那个常数**δ=2 和 δ=3
+    两边都加**——分子不变、分母变大，于是 20% 的真实增益测出来只有 14.0%，15% 测成 10.5%
+    （过不了 12.6% 的门槛）。**最糟的是 12.7 第 4 条第 ③ 款不会报警**（稀释系数 0.70 落在
+    `[1/2, 2]` 里），所以它是一个**会静默通过所有检查的系统性低估**。
+
+    而且"每步一次"本来就不是 bootstrap 的粒度：它要办的事（12.5 第 2 笔账）是让各 rank 建
+    NCCL communicator 的时机一致，而 **communicator 是每个进程组建一次**。
+
+    ## 为什么不能无条件缓存（查过了，不是猜的）
+
+    `_resolve_groups` 在 `p2p_communicator is None` 时从
+    `parallel_state.get_pipeline_model_parallel_group()` 取组，那是个模块级全局
+    （`parallel_state.py:2066`），只在 `initialize_model_parallel` 里赋值
+    （`parallel_state.py:1498`）、只在 `destroy_model_parallel` 里清空
+    （`parallel_state.py:3250`）。**一轮 `pretrain` 之内没有任何东西在 iteration 之间改它**
+    （`destroy_model_parallel` 在训练侧唯一的调用方是 `training.destroy_global_state()`）。
+
+    **但它在一个进程里确实会变**：`destroy_global_state()` 的唯一调用方是
+    `inprocess_restart.py:29`，而**我们自己的入口脚本就开着那条路**
+    （`maybe_wrap_for_inprocess_restart`）。重启之后 `pretrain` 重新进来、组重新建，
+    于是同一个进程里会出现**另一个**进程组对象。所以缓存必须**按身份判**（见 `_can_reuse`），
+    不能无条件返回。
+
+    `device` 也进 key：`P2PTransport` 在构造时就把 `torch.cuda.current_device()` 存下来了，
+    缓存一个绑在别的设备上的实例会让 `post_recv` 在错的设备上分配缓冲区。
     """
-    return P2PTransport(
-        pp_group=p2p_communicator.pp_group,
-        prev_rank=None if p2p_communicator.is_pp_first_stage else p2p_communicator.prev_rank,
-        next_rank=None if p2p_communicator.is_pp_last_stage else p2p_communicator.next_rank,
-        dtype=config.pipeline_dtype,
+    pp_group = p2p_communicator.pp_group
+    prev_rank = None if p2p_communicator.is_pp_first_stage else p2p_communicator.prev_rank
+    next_rank = None if p2p_communicator.is_pp_last_stage else p2p_communicator.next_rank
+    dtype = config.pipeline_dtype
+    device = torch.cuda.current_device()
+
+    if _can_reuse(_TRANSPORT_CACHE["key"], pp_group, prev_rank, next_rank, dtype, device):
+        return _TRANSPORT_CACHE["transport"]
+
+    transport = P2PTransport(
+        pp_group=pp_group,
+        prev_rank=prev_rank,
+        next_rank=next_rank,
+        dtype=dtype,
+        device=device,
     )
+    _TRANSPORT_CACHE["key"] = (pp_group, prev_rank, next_rank, dtype, device)
+    _TRANSPORT_CACHE["transport"] = transport
+    return transport
