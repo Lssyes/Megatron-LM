@@ -109,24 +109,49 @@ def why_missing() -> str:
     )
 
 
-def run_pass(name: str, plan, config):
-    """调一个 pass。签名两种都试；返回跑完之后该用的那份 `Plan`。"""
+def run_pass(name: str, plan, config, **extra):
+    """调一个 pass。**按参数名绑定**，不按个数；返回跑完之后该用的那份 `Plan`。
+
+    为什么必须按名字：这里原来写的是「有两个以上位置参数就传 `(plan, config)`」。
+    `pre_validate` 后来多了一个 `max_in_flight_activations=None`（12.4 的在飞激活上限），
+    于是那条启发式把 `config` 塞进了上限那个槽，报出来是
+    「在飞激活上限必须是 >= 1 的整数，拿到 GraphConfig(...)」——一份**合法**计划被判红，
+    而且报错指向一个根本不存在的问题。
+
+    这是决策表 4.18 的同一个形状：**我以为传进去的是那个意思，中间却有一层把它改了解释**。
+    修法就是不再猜——只把 `config` 绑给**真的有一个叫 `config` 的参数**的 pass，其余可选
+    参数一律留默认值，除非调用方用 `extra` 明确点名。
+
+    只看签名和参数名，不看函数体（决策表 4.14）。
+    """
     fn = PASSES[name]
+    kwargs = {}
     try:
-        sig = inspect.signature(fn)
-        slots = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        ]
-        takes_config = len(slots) >= 2 or any(p.name == "config" for p in sig.parameters.values())
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
-        takes_config = True
-    if takes_config:
-        out = fn(plan, config)
-    else:
-        out = fn(plan)
+        params = {}
+    if "config" in params:
+        kwargs["config"] = config
+    for key, value in extra.items():
+        if key in params:
+            kwargs[key] = value
+        else:
+            raise TypeError(
+                "pass %s 没有名叫 %r 的参数（它的参数是 %s）。"
+                "裁判不替实现猜参数该绑到哪个槽上。" % (name, key, list(params))
+            )
+    out = fn(plan, **kwargs)
     return plan if out is None else out
+
+
+def pass_accepts(name: str, param: str) -> bool:
+    """`name` 这个 pass 有没有一个叫 `param` 的参数。用来判断某条路通了没有。"""
+    if name not in PASSES:
+        return False
+    try:
+        return param in inspect.signature(PASSES[name]).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def run_pipeline(plan, config, upto: str = "validate_comm"):

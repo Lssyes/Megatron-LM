@@ -105,16 +105,26 @@ def _pair_ids(num_stages: int, num_microbatches: int) -> dict:
 def canonical_comm_plan(num_stages: int, num_microbatches: int):
     """手写一份合法的、**已经带收发节点和 peer_stage** 的 1F1B 计划。
 
-    这是 `oracle` 对“五个 pass 跑完应该长什么样”的独立预期，用来当性质 5/6/7 反例的
-    底板（那三条性质说的都是 pass 4 之后的形状，拿只有计算节点的计划造不出反例）。
+    这是 `oracle` 对“五个 pass 跑完应该长什么样”的独立预期，用来当性质 5/6 和「通信造成
+    的循环等待」那几条反例的底板（它们说的都是插完收发之后的形状）。
+    """
+    return attach_comm_nodes(canonical_compute_plan(num_stages, num_microbatches))
 
-    收发的位置取最朴素的那种：`RECV` 紧贴在消费它的计算节点之前，`SEND` 紧贴在产出它
-    的计算节点之后。通信节点的 `layer_group` 按**决策表 4.8** 取本 stage 侧，即和它紧贴
-    的那个计算节点相同。同 stage 的边（最后一个层组的 F → BW）不插通信节点。
+
+def attach_comm_nodes(base):
+    """给一份**只有计算节点**的计划补上收发节点和 `peer_stage`。原地改 `base` 并返回它。
+
+    收发的位置取最朴素的那种（也是决策表 4.11 给第一版定的那种）：`RECV` 紧贴在消费它的
+    计算节点之前，`SEND` 紧贴在产出它的计算节点之后。通信节点的 `layer_group` 按
+    **决策表 4.8** 取本 stage 侧，即和它紧贴的那个计算节点相同。同 stage 的边（最后一个
+    层组的 F → BW）不插通信节点。
+
+    只认 `layer_group == stage` 的第一版形状，所以 1F1B 和任意 δ 的计划都能用。
     """
     from flexsched.graph import Plan
 
-    base = canonical_compute_plan(num_stages, num_microbatches)
+    num_stages = base.num_stages
+    num_microbatches = base.num_microbatches
     ids = _pair_ids(num_stages, num_microbatches)
     last = num_stages - 1
     stages = []
@@ -174,13 +184,208 @@ def canonical_comm_plan(num_stages: int, num_microbatches: int):
                         )
                     )
         stages.append(out)
+    base.stages = stages
+    base.produced_by = "%s+oracle_comm" % base.produced_by
+    return base
+
+
+def min_microbatches_for_delta(num_stages: int, delta: int) -> int:
+    """扫 δ 时 `m` 的下限：`δ(S-1) + 1`。
+
+    **这不是品味问题，是扫描有不有效的问题**（技术方案 12.7 第 1 条）。启动数向量的规则 4
+    把每一项钳在 `m` 上，`m` 不够大时**钳位会把不同的 δ 压成同一份计划**——于是「扫了等于
+    没扫」，而且会给出「全部通过」的假证据。
+
+    最要紧的是**没有哪一层会替你拦住这件事**（决策表 4.18 的病例）：规则 3 只要求向量
+    **非增**，而钳位**保持非增**，所以钳位后的向量照样通得过 `validate_launch_counts`。
+    实测：`δ=5, S=4` 的原始向量 `[16,11,6,1]` 在 `m=8` 时被拦（越界），但钳位后的
+    `[8,8,6,1]` **通过**，而它实际的 δ 已经是 `[0,2,5]`。
+
+    所以这条要写成**硬断言**，不是注释；而且还要**从产出的计划反推实际 δ 再断言**
+    （决策表 4.18a：输入和断言之间有变换时，权威是产出物）。
+    """
+    return delta * (num_stages - 1) + 1
+
+
+def launch_counts_for_delta(num_stages: int, num_microbatches: int, delta: int) -> tuple:
+    """δ 等差的启动数向量，按 `m` 钳位。
+
+    定义照接口文档第 13 节：0-indexed，`launch[r]` 是 stage r 预热期启动的前向数，
+    `launch[S-1] == 1`，相邻差 δ。于是 `launch[r] = δ(S-1-r) + 1`，再钳到 `m`。
+    """
+    return tuple(
+        min(delta * (num_stages - 1 - r) + 1, num_microbatches) for r in range(num_stages)
+    )
+
+
+def expand_launch_counts_oracle(num_stages: int, num_microbatches: int, launch):
+    """把启动数向量铺成只有计算节点的计划。**照接口文档第 14 节那张表独立写**，不调展开器。
+
+    对 stage `r`，令 `N = launch[r]`、`w = N - 1`：预热 `F(0..w-1)`；稳态重复 `m - w` 次，
+    第 k 次是 `F(w+k)` 然后 `BW(k)`；收尾 `BW(m-w .. m-1)`。
+    """
+    from flexsched.graph import Plan
+
+    stages = []
+    for r in range(num_stages):
+        warmup = launch[r] - 1
+        seq = [Node(op=OpType.F, stage=r, mb=mb, layer_group=r) for mb in range(warmup)]
+        for k in range(num_microbatches - warmup):
+            seq.append(Node(op=OpType.F, stage=r, mb=warmup + k, layer_group=r))
+            seq.append(Node(op=OpType.BW, stage=r, mb=k, layer_group=r))
+        seq.extend(
+            Node(op=OpType.BW, stage=r, mb=mb, layer_group=r)
+            for mb in range(num_microbatches - warmup, num_microbatches)
+        )
+        stages.append(seq)
     return Plan(
         num_stages=num_stages,
         num_microbatches=num_microbatches,
         num_layer_groups=num_stages,
-        produced_by="oracle_canonical_1f1b_with_comm(S=%d,M=%d)" % (num_stages, num_microbatches),
+        produced_by="oracle_delta_plan(S=%d,m=%d,launch=%s)" % (num_stages, num_microbatches, tuple(launch)),
         stages=stages,
     )
+
+
+def canonical_delta_plan(num_stages: int, num_microbatches: int, delta: int):
+    """δ 参数化的合法计划（只有计算节点）。`m` 不够大就**直接报错**，不悄悄降级。"""
+    need = min_microbatches_for_delta(num_stages, delta)
+    if num_microbatches < need:
+        raise ValueError(
+            "网格不合法：S=%d、δ=%d 要求 m >= δ(S-1)+1 = %d，拿到 m=%d。"
+            "继续下去钳位会把 δ 悄悄改掉，扫了等于没扫（技术方案 12.7 第 1 条）。"
+            % (num_stages, delta, need, num_microbatches)
+        )
+    return expand_launch_counts_oracle(
+        num_stages, num_microbatches, launch_counts_for_delta(num_stages, num_microbatches, delta)
+    )
+
+
+def derive_launch_counts_from_plan(plan) -> tuple:
+    """**从产出物反推**每个 stage 的启动数，不看任何人传进去的向量（决策表 4.18a）。
+
+    按展开规则，一个 stage 的序列是「预热 w 个 F」+「稳态 (F, BW) 交替」+「收尾全是 BW」，
+    所以**第一个 `BW` 之前的 `F` 个数恰好等于 `N`**（预热 w 个，再加稳态第一次那个 F）。
+    边界对得上：最后一段 `N=1`，序列是 `F0 BW0 F1 BW1 …`，第一个 BW 之前只有 1 个 F。
+    """
+    out = []
+    for seq in plan.stages:
+        count = 0
+        for node in seq:
+            if node.op is OpType.BW:
+                break
+            if node.op is OpType.F:
+                count += 1
+        out.append(count)
+    return tuple(out)
+
+
+def derive_deltas_from_plan(plan) -> tuple:
+    """从产出物反推相邻两级的 δ：`launch[r] - launch[r+1]`。"""
+    launch = derive_launch_counts_from_plan(plan)
+    return tuple(launch[r] - launch[r + 1] for r in range(len(launch) - 1))
+
+
+def oracle_inflight_peak(plan) -> tuple:
+    """每个 stage 的**在飞激活峰值**（第 9 条性质，技术方案 12.4）。**独立推法**。
+
+    推法只用一句话的物理：一个 `F` 把它那份激活存下来，对应的 `BW` 把它消掉。所以在
+    stage r 的列表上走一遍，`F` 加一、`BW` 减一，过程中的最大值就是峰值。
+
+    合法的 1F1B / δ 计划上，这个值应当**恰好等于该 stage 的启动数 `launch[r]`**：预热段把
+    `w = N-1` 份激活堆起来，稳态段第一个 `F` 让它到 `N`，之后每次 `F`/`BW` 成对、不再升高。
+    这条等式是本函数的交叉检查，写成了测试。
+    """
+    out = []
+    for seq in plan.stages:
+        live = 0
+        peak = 0
+        for node in seq:
+            if node.op is OpType.F:
+                live += 1
+                if live > peak:
+                    peak = live
+            elif node.op is OpType.BW:
+                live -= 1
+        out.append(peak)
+    return tuple(out)
+
+
+def retired_deadlock_plan_now_legal():
+    """那个**退役**的反例：会合点模型下它死锁，非阻塞模型下它**合法**。
+
+    两个 stage 都从一个 `RECV` 开始，而对方的 `SEND` 排在自己那个 `RECV` 后面。会合点
+    语义下这是经典的互等（旧套子里它叫 `p7_明显`）。**post 不阻塞之后它活了**：两个
+    `RECV` 只是挂上去，两个 stage 各自往下走到真正的消费点，两边的 `SEND` 就都 post 出去
+    了，环自己解开。
+
+    它现在的用处是**正例**，而且是一个很尖的正例：
+
+    * 新边（`SEND → 消费者`）在它上面**不报环** —— 对的，它能跑。
+    * 旧边（`SEND → RECV 节点`）在它上面**报环** —— 那就是 12.3a 要搬家的理由：
+      旧边凭空多了一条依赖，会把能跑的计划判红。
+
+    所以这份计划同时钉住两件事：反例退役是对的，边搬家是必要的。
+    """
+    from flexsched.graph import Plan
+
+    stage0 = [
+        Node(op=OpType.RECV_GRAD, stage=0, mb=0, layer_group=0, comm_peer_stage=1, comm_pair_id=1),
+        Node(op=OpType.F, stage=0, mb=0, layer_group=0, send_peer_stage=1),
+        Node(op=OpType.SEND_ACT, stage=0, mb=0, layer_group=0, comm_peer_stage=1, comm_pair_id=0),
+        Node(op=OpType.BW, stage=0, mb=0, layer_group=0, recv_peer_stage=1),
+    ]
+    stage1 = [
+        Node(op=OpType.RECV_ACT, stage=1, mb=0, layer_group=1, comm_peer_stage=0, comm_pair_id=0),
+        Node(op=OpType.F, stage=1, mb=0, layer_group=1, recv_peer_stage=0),
+        Node(op=OpType.BW, stage=1, mb=0, layer_group=1, send_peer_stage=0),
+        Node(op=OpType.SEND_GRAD, stage=1, mb=0, layer_group=1, comm_peer_stage=0, comm_pair_id=1),
+    ]
+    return Plan(
+        num_stages=2,
+        num_microbatches=1,
+        num_layer_groups=2,
+        produced_by="oracle_retired_deadlock_now_legal",
+        stages=[stage0, stage1],
+    )
+
+
+def cycle_with_old_comm_edge(plan) -> bool:
+    """按**旧**规则（通信边连到 `RECV` 节点）建图，问它报不报环。
+
+    只在自检里用，用来证明 12.3a 那次边搬家是必要的：旧边会把能跑的计划判红。
+    """
+    nodes = [(s, k) for s, seq in enumerate(plan.stages) for k in range(len(seq))]
+    succ = {n: [] for n in nodes}
+    indeg = {n: 0 for n in nodes}
+
+    def edge(a, b):
+        succ[a].append(b)
+        indeg[b] += 1
+
+    pos = _positions(plan)
+    for s, seq in enumerate(plan.stages):
+        for k in range(1, len(seq)):
+            edge((s, k - 1), (s, k))
+        for k, node in enumerate(seq):
+            if not node.op.is_computation():
+                continue
+            key = node.get_prev_key(plan.num_layer_groups)
+            if key is not None and key in pos:
+                edge(pos[key], (s, k))
+    for _pid, slot in _pair_positions(plan).items():
+        if len(slot["send"]) == 1 and len(slot["recv"]) == 1:
+            edge(slot["send"][0], slot["recv"][0])  # 旧边：连到 RECV 节点本身
+    ready = [n for n in nodes if indeg[n] == 0]
+    done = 0
+    while ready:
+        cur = ready.pop()
+        done += 1
+        for nxt in succ[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+    return done != len(nodes)
 
 
 def expected_comm_node_count(num_stages: int, num_microbatches: int) -> int:
@@ -293,6 +498,26 @@ def _pair_positions(plan) -> dict:
     return pairs
 
 
+#: `RECV_*` 的 op → 消费它的计算节点的 op。按决策表 4.8，通信节点的 `layer_group` 取本
+#: stage 侧，所以 `RECV_ACT(lg, mb)` 的消费者就是本 stage 的 `F(lg, mb)`。
+CONSUMER_OP = {OpType.RECV_ACT: OpType.F, OpType.RECV_GRAD: OpType.BW}
+
+
+def _consumer_index(seq, recv):
+    """`recv` 在本 stage 列表 `seq` 里的消费者下标；找不到返回 `None`。
+
+    「谁消费这个 `RECV`」只在这里定义一次。性质 4（搬了家的那条通信边）、性质 6（接收早于
+    消费）、性质 8（消费者等传输）三处都调它——三处各写一份的话，它们就会各自漂。
+    """
+    want = CONSUMER_OP.get(recv.op)
+    if want is None:
+        return None
+    for j, other in enumerate(seq):
+        if other.op is want and other.layer_group == recv.layer_group and other.mb == recv.mb:
+            return j
+    return None
+
+
 def oracle_check_p4_dependencies(plan) -> list:
     """性质 4 依赖可解：前驱存在、整张图无环、每个节点都可达。
 
@@ -336,9 +561,21 @@ def oracle_check_p4_dependencies(plan) -> list:
                 )
                 continue
             add_edge(pos[prev], (s, k))
+    # 通信那条边连到**消费那个 `RECV` 的计算节点**，不连到 `RECV` 节点本身。
+    #
+    # 出处：12.1 表格第 3 行 + 12.3a。`RECV_*` 是「post 一个 irecv」，**post 本身根本不需要
+    # 对端先 send**，所以把 `SEND → RECV 节点` 当成调度依赖，会在**其实能跑**的计划上报成环。
+    # 等待发生在消费点，所以边是 `SEND → 消费者`。
+    #
+    # 这条边搬完之后，通信造成的循环等待本身就是这里的环，于是**性质 7 并进性质 4**，
+    # 原来那个会合点模拟整个删掉了（12.3a）。
     for pair_id, slot in _pair_positions(plan).items():
-        if len(slot["send"]) == 1 and len(slot["recv"]) == 1:
-            add_edge(slot["send"][0], slot["recv"][0])
+        if len(slot["send"]) != 1 or len(slot["recv"]) != 1:
+            continue
+        rs, rk = slot["recv"][0]
+        consumer = _consumer_index(plan.stages[rs], plan.stages[rs][rk])
+        if consumer is not None:
+            add_edge(slot["send"][0], (rs, consumer))
 
     ready = [n for n in nodes if indeg[n] == 0]
     done = 0
@@ -401,17 +638,12 @@ def oracle_check_p6_recv_before_consumer(plan) -> list:
     消费者就是本 stage 的 `BW(lg, mb)`。
     """
     bad = []
-    wanted = {OpType.RECV_ACT: OpType.F, OpType.RECV_GRAD: OpType.BW}
     for i, seq in enumerate(plan.stages):
         for k, node in enumerate(seq):
-            if node.op not in wanted:
+            if node.op not in CONSUMER_OP:
                 continue
-            want = wanted[node.op]
-            spot = None
-            for j, other in enumerate(seq):
-                if other.op is want and other.layer_group == node.layer_group and other.mb == node.mb:
-                    spot = j
-                    break
+            want = CONSUMER_OP[node.op]
+            spot = _consumer_index(seq, node)
             if spot is None:
                 bad.append(
                     "stage %d 上 %s 没有消费者（本 stage 找不到 %s layer_group=%d mb=%d）"
@@ -434,10 +666,14 @@ def oracle_batch_indices(nodes, start: int) -> list:
 
     `start` 指到计算节点上时返回空列表（那里不起批）。
 
-    这一份是**独立推导**：`oracle_check_p7_no_deadlock` 的模拟用它，
-    `test_oracle_crosscheck_flush.py` 也用它去和 `impl-a` 的 `collect_batch` 对账。
-    两处共用同一个函数，所以「裁判这边只有一份切批判据」这件事本身是成立的——
-    不然对账就变成了我自己的两份在互相印证。
+    **切批规则在非阻塞模型下没有变**（12.3b）：12.1 表格第 4 行说一段连续的通信节点
+    「**仍然**攒成一批用一次 `batch_isend_irecv` post」，变的只是「这一批不再是会合点」。
+    所以这一份判据照旧成立，`test_oracle_crosscheck_flush.py` 拿它和 `impl-a` 的
+    `collect_batch` 对账也照旧有效。
+
+    原来还有一个用它的地方——性质 7 那个会合点模拟——**按 12.3a 已经整个删掉**（死锁退化成
+    依赖环，归性质 4 的成环检测）。于是本函数现在只有对账这一个用处；「裁判这边只有一份
+    切批判据」改由 `test_oracle_crosscheck_flush` 里那条 `ast` 断言把守（只许有一处 `def`）。
     """
     out = []
     k = start
@@ -447,92 +683,37 @@ def oracle_batch_indices(nodes, start: int) -> list:
     return out
 
 
-def oracle_check_p7_no_deadlock(plan) -> list:
-    """性质 7 不死锁：按"攒批 + 一批里每一对都配上才算过去"推进，所有 stage 都要走到底。
-
-    攒批判据：从当前位置起**连续的一段通信节点**是一批，一起挂上（`batch_isend_irecv`
-    的语义），下一个计算节点要用它们，所以在那之前必须全部完成。一对传输只要两头都挂
-    上过就算消解（挂上就不会撤，所以用一个累积的 `resolved` 集合记住，不能只看当前这
-    一轮——不然“对端已经走过去了”会被误判成死锁）。
-
-    一轮下来没有任何一批能完成、而又没走完，就是死锁。
-    """
-    num = len(plan.stages)
-    ptr = [0] * num
-    pairs = _pair_positions(plan)
-    resolved = set()
-    while True:
-        changed = False
-        for s in range(num):
-            seq = plan.stages[s]
-            while ptr[s] < len(seq) and seq[ptr[s]].op.is_computation():
-                ptr[s] += 1
-                changed = True
-        batches = []
-        for s in range(num):
-            # 切批走 `oracle_batch_indices` 这**一个**函数，不在这里另写一份。
-            # `test_oracle_crosscheck_flush.py` 有一条测试用替身证明这里真的调了它——
-            # 不然和 `impl-a` 的 `collect_batch` 对账就变成自说自话。
-            batches.append([(s, k) for k in oracle_batch_indices(plan.stages[s], ptr[s])])
-        posted = set()
-        for batch in batches:
-            posted.update(batch)
-        for pair_id, slot in pairs.items():
-            if len(slot["send"]) != 1 or len(slot["recv"]) != 1:
-                continue
-            if slot["send"][0] in posted and slot["recv"][0] in posted:
-                resolved.add(pair_id)
-        for s in range(num):
-            batch = batches[s]
-            if not batch:
-                continue
-            ok = True
-            for spot in batch:
-                pid = plan.stages[spot[0]][spot[1]].comm_pair_id
-                if pid not in resolved:
-                    ok = False
-                    break
-            if ok:
-                ptr[s] += len(batch)
-                changed = True
-        if not changed:
-            break
-    bad = []
-    for s in range(num):
-        if ptr[s] < len(plan.stages[s]):
-            node = plan.stages[s][ptr[s]]
-            bad.append(
-                "死锁：stage %d 卡在第 %d 个节点 %s（comm_pair_id=%s），后面还有 %d 个没跑"
-                % (s, ptr[s], _fmt(node), node.comm_pair_id, len(plan.stages[s]) - ptr[s])
-            )
-    return bad
-
-
 def oracle_check_p8_times(plan, config: GraphConfig, check_duration: bool = True) -> list:
     """性质 8 时间自洽：`start_time` 不早于所有前驱的 `end_time`，跨 stage 还要加 `cost_comm`。
 
-    四件事分开量：
+    口径是**技术方案 12.3c**（非阻塞模型下的计时后果）。六条，逐条标明是等式还是下界——
+    这个区分本身也是 12.3c 定的：**通则管「时间轴上的先后」，不管「模型参数」和「结构」。**
 
-    * **每个节点**都得有时间——通信节点也要。按**决策表 4.12**，`add_time` 排在
-      `insert_comm_nodes` **之后**，它一视同仁地处理所有节点，所以收发节点跑完也必须
-      带着时间；留 `None` 就是漏算。
-    * 时长（`check_duration`）：计算节点取本 stage 的 `cost_f` / `cost_b`，**通信节点取
-      那条链路的 `cost_comm[min(本端 stage, 对端 stage)]`**（决策表 4.12：链路代价从
-      「边上的权重」挪到了节点自己的时长里）。**不量时长的话，“所有时间一律填 0”这种
-      实现能骗过性质 8**：0 >= 0 处处成立。
-    * 次序，分两种节点说。**计算节点**在同一个 stage 里按程序序不重叠（哑执行器是串行
-      的）。**通信节点不要求串行**：按决策表 4.11，连续的一段通信节点被攒成**一批**用
-      `batch_isend_irecv` 提交，一批是一次 rendezvous——那是一个并发的操作，批里 N 个
-      节点共用一个时间窗，不是各占一段。所以这里只要求通信节点「不早于它前面最近的那个
-      计算节点跑完」（批是在那个点挂上的），以及「消费某个 `RECV` 的计算节点不早于那个
-      `RECV` 结束」。
-      （这一条我一开始写成了「所有节点一律串行」，被 `impl-a` 的实现照出来是错的：
-      串行会把一批 N 个收发算成 N 个 `cost_comm`，既不合物理，也正好在「慢链路」这个
-      本项目要研究的维度上把时间模型做成悲观的。见 002 回执。）
-    * 数据依赖：本 stage 的前驱直接比；跨 stage 的前驱要再加上那条链路的 `cost_comm`。
-      这一条在新顺序下**仍然成立且不是重复计数**：跨 stage 的那条路径现在要穿过
-      `SEND` 和 `RECV` 两个节点，而它们各自的时长就是 `cost_comm`，所以
-      「前驱的 end 加一个 `cost_comm`」是这条路径的一个下界，取等号时最紧。
+    1. **每个节点都得有时间**，通信节点也要（`add_time` 排在插收发之后，一视同仁）。
+    2. **计算节点时长 = 本 stage 的 `cost_f` / `cost_b`**，**等式**。
+    3. **通信节点时长 = 0**，**等式**。`SEND_*` / `RECV_*` 是「post 一个 isend/irecv，
+       非阻塞、立刻返回」（12.1 表格第 1、2 行），所以它在本 stage 的时间轴上不占时间。
+       **不为 post 开销留字段也不留参数**：overlap-exp 实测的代价是「只要卡上有 NCCL
+       kernel 就持续付的那笔」，不是「每次 post 的固定开销」，建模成节点时长形状就不对；
+       那笔账归 PR 8 的「实测对预测」。
+    4. **通信节点不早于它前面最近那个计算节点跑完**，**下界**。批是在那个点挂上的。
+       批内的若干收发可以共用一个时间窗，所以**不**要求它们彼此串行（决策表 4.11：
+       一段连续的通信节点是一次 `batch_isend_irecv`，一个并发操作）。
+    5. **消费某个 `RECV` 的计算节点，不早于「配对的那个 `SEND` 的 `start` 加上该链路的
+       `cost_comm`」**，**下界**。传输在发送方 post 之后才开始流逝，而消费者等的是 handle。
+       **刻意不写成 `max(SEND.start, RECV.start) + cost_comm`**：rendezvous 协议下传输
+       确实要两边都 post 才开始，但 **eager 协议下发送方可以先把数据推出去**，接收方只要
+       在 `t_s + c` 之前 post，数据仍可能在 `t_s + c` 到。`max(...)` 那个版本对 eager
+       协议**过强，会把一个物理上合法而且更快的实现判红**。裁判的断言必须是下界——
+       **裁判不许禁止正确的行为**（12.3c）。
+    6. **跨 stage 的前驱：`start >= 前驱.end + cost_comm`**，**下界**。这一条
+       **在会合点模型和非阻塞模型下都成立**，所以 12.3c 把它留着当「**与模型无关的锚点**」：
+       `SEND.start >= 前驱.end` 是同 stage 的程序序，加上第 5 条即得。
+
+    为什么第 2、3 条必须是等式而不是下界：时长的「乐观方向」是**更短**，所以下界形式
+    `时长 >= 0` 是句废话。单 stage 上没有跨 stage 的边去兜底，「所有时间一律填 0」这种
+    实现**只有量时长才抓得住**（有测试 `test_duration_check_is_what_catches_all_zero_times`
+    把守）。
     """
     bad = []
     pos = {}
@@ -542,23 +723,21 @@ def oracle_check_p8_times(plan, config: GraphConfig, check_duration: bool = True
                 pos[node.key()] = (s, k, node)
 
     def _want_duration(stage, node):
-        """这个节点该有多长；拿不准返回 `None`（不量）。"""
+        """这个节点该有多长（第 2、3 条，都是等式）。"""
         if node.op is OpType.F:
             return config.cost_f[stage]
         if node.op is OpType.BW:
             return config.cost_b[stage]
-        peer = node.comm_peer_stage
-        if peer is None:
-            return None  # 对端没填，性质 5 会报，这里不重复报
-        link = min(stage, peer)
-        if not 0 <= link < len(config.cost_comm):
-            return None
-        return config.cost_comm[link]
+        return 0.0  # 第 3 条：post 不占时间（12.3c）
 
-    consumed_by = {OpType.RECV_ACT: OpType.F, OpType.RECV_GRAD: OpType.BW}
+    send_by_pair = {}
+    for s, seq in enumerate(plan.stages):
+        for node in seq:
+            if node.op.is_send():
+                send_by_pair[node.comm_pair_id] = (s, node)
+
     for s, seq in enumerate(plan.stages):
         prev_compute = None  # 本 stage 上一个计算节点
-        pending_recvs = []  # 还没碰到消费者的 RECV
         for node in seq:
             if node.start_time is None or node.end_time is None:
                 bad.append(
@@ -576,7 +755,11 @@ def oracle_check_p8_times(plan, config: GraphConfig, check_duration: bool = True
             want = _want_duration(s, node)
             if check_duration and want is not None:
                 if abs((node.end_time - node.start_time) - want) > TIME_TOL:
-                    which = "本 stage 的 cost" if node.op.is_computation() else "该链路的 cost_comm"
+                    which = (
+                        "本 stage 的 cost"
+                        if node.op.is_computation()
+                        else "0（post 非阻塞、不占时间，见 12.3c 第 3 条）"
+                    )
                     bad.append(
                         "stage %d 上 %s 的时长是 %r，应当是%s %r"
                         % (s, _fmt(node), node.end_time - node.start_time, which, want)
@@ -590,22 +773,43 @@ def oracle_check_p8_times(plan, config: GraphConfig, check_duration: bool = True
                         "end_time %r" % (s, _fmt(node), node.start_time, _fmt(prev_compute), prev_compute.end_time)
                     )
             if node.op.is_computation():
-                # 消费某个 RECV 的计算节点，不能早于那个 RECV 结束。
-                for recv in pending_recvs:
-                    if (
-                        consumed_by.get(recv.op) is node.op
-                        and recv.layer_group == node.layer_group
-                        and recv.mb == node.mb
-                        and recv.end_time is not None
-                        and node.start_time < recv.end_time - TIME_TOL
-                    ):
-                        bad.append(
-                            "stage %d 上 %s 的 start_time %r 早于它消费的 %s 的 end_time %r"
-                            % (s, _fmt(node), node.start_time, _fmt(recv), recv.end_time)
-                        )
                 prev_compute = node
-            elif node.op.is_recv():
-                pending_recvs.append(node)
+
+    # 第 5 条：消费者不早于「配对 SEND 的 start + 该链路的 cost_comm」（下界）。
+    for s, seq in enumerate(plan.stages):
+        for recv in seq:
+            if recv.op not in CONSUMER_OP:
+                continue
+            spot = _consumer_index(seq, recv)
+            if spot is None:
+                continue  # 没有消费者，性质 6 会报，这里不重复报
+            consumer = seq[spot]
+            pair = send_by_pair.get(recv.comm_pair_id)
+            if pair is None or consumer.start_time is None:
+                continue  # 没配上，性质 5 会报
+            ss, send = pair
+            if send.start_time is None:
+                continue
+            link = min(ss, s)
+            if not 0 <= link < len(config.cost_comm):
+                continue
+            earliest = send.start_time + config.cost_comm[link]
+            if consumer.start_time < earliest - TIME_TOL:
+                bad.append(
+                    "stage %d 上 %s 的 start_time %r 早于它等的那次传输最早可能到的时刻 %r"
+                    "（配对 SEND %s 在 stage %d 的 start_time %r，加链路 %d 的 cost_comm %r）"
+                    % (
+                        s,
+                        _fmt(consumer),
+                        consumer.start_time,
+                        earliest,
+                        _fmt(send),
+                        ss,
+                        send.start_time,
+                        link,
+                        config.cost_comm[link],
+                    )
+                )
     for s, seq in enumerate(plan.stages):
         for node in seq:
             if not node.op.is_computation() or node.start_time is None:
@@ -673,16 +877,28 @@ def oracle_check_peer_stage_fields(plan) -> list:
 
 
 #: 性质号 → (一句话, 判定函数)。判定函数签名统一成 `(plan, config)`。
+#:
+#: **没有 7。** 按 12.3a，非阻塞之后通信死锁退化成依赖环，性质 7（不死锁）整个并进
+#: 性质 4（依赖可解）——只要那条通信边连到**消费者**而不是 `RECV` 节点。号留空不复用，
+#: 这样回执和过去的卡里提到「性质 7」时还对得上。
+#:
+#: 第 9 条（在飞激活峰值，12.4）在下面单独定义，不进这张表：它要 `launch` 向量当期望值，
+#: 签名和这里的 `(plan, config)` 对不上。
 ORACLE_PROPERTIES = {
     1: ("位置一致", lambda plan, config: oracle_check_p1_stage_matches_index(plan)),
     2: ("完备且不重复", lambda plan, config: oracle_check_p2_complete_and_unique(plan)),
     3: ("局部次序", lambda plan, config: oracle_check_p3_local_order(plan)),
-    4: ("依赖可解", lambda plan, config: oracle_check_p4_dependencies(plan)),
+    4: ("依赖可解（含通信造成的循环等待）", lambda plan, config: oracle_check_p4_dependencies(plan)),
     5: ("收发配对", lambda plan, config: oracle_check_p5_comm_pairing(plan)),
     6: ("接收早于消费", lambda plan, config: oracle_check_p6_recv_before_consumer(plan)),
-    7: ("不死锁", lambda plan, config: oracle_check_p7_no_deadlock(plan)),
     8: ("时间自洽", lambda plan, config: oracle_check_p8_times(plan, config)),
 }
+
+#: 还在用的性质号，按顺序。到处别再写 `range(1, 8)`。
+ORACLE_PROPERTY_IDS = (1, 2, 3, 4, 5, 6, 8)
+
+#: 形状类性质（不含时间那条）。合法计划在这些上必须全干净。
+SHAPE_PROPERTY_IDS = (1, 2, 3, 4, 5, 6)
 
 
 # ---------------------------------------------------------------------------
@@ -1165,43 +1381,35 @@ def build_mutants() -> list:
         )
     )
 
-    # ---- 性质 7：不死锁 ----
-    stage0 = [
-        Node(op=OpType.RECV_GRAD, stage=0, mb=0, layer_group=0, comm_peer_stage=1, comm_pair_id=1),
-        Node(op=OpType.F, stage=0, mb=0, layer_group=0, send_peer_stage=1),
-        Node(op=OpType.SEND_ACT, stage=0, mb=0, layer_group=0, comm_peer_stage=1, comm_pair_id=0),
-        Node(op=OpType.BW, stage=0, mb=0, layer_group=0, recv_peer_stage=1),
-    ]
-    stage1 = [
-        Node(op=OpType.RECV_ACT, stage=1, mb=0, layer_group=1, comm_peer_stage=0, comm_pair_id=0),
-        Node(op=OpType.F, stage=1, mb=0, layer_group=1, recv_peer_stage=0),
-        Node(op=OpType.BW, stage=1, mb=0, layer_group=1, send_peer_stage=0),
-        Node(op=OpType.SEND_GRAD, stage=1, mb=0, layer_group=1, comm_peer_stage=0, comm_pair_id=1),
-    ]
+    # ---- 通信造成的循环等待（原性质 7，按 12.3a 并进性质 4）----
+    #
+    # 这两条反例在**非阻塞语义**下重推过。旧的那个「两个 stage 都从一个 RECV 开始、互等」
+    # 已经**作废**：post 不阻塞，两个 RECV 只是挂上去，两个 stage 各自走到消费点时两边的
+    # SEND 都已 post，环自己解开——**它描述的坏事在新模型里不再是坏事**。
+    # 作废的那个留在 002/004 回执里有记录，不再放进套子，免得在正确实现上变红。
+    #
+    # 新的「明显坏」：stage 0 把**所有** SEND_ACT 挪到列表最末尾（在全部 BW 之后）。
+    # 于是 stage 1 一个前向都做不了（激活永远不来），stage 0 也一个反向都做不了（梯度要
+    # stage 1 先算）。这在非阻塞下是真环，而且一眼看得出。
+    plan = canonical_comm_plan(2, 2)
+    sends = [n for n in plan.stages[0] if n.op is OpType.SEND_ACT]
+    plan.stages[0] = [n for n in plan.stages[0] if n.op is not OpType.SEND_ACT] + sends
     out.append(
         Mutant(
-            name="p7_明显_两个stage都从一个收开始，互等",
-            prop=7,
+            name="p4_明显_非阻塞下stage0的所有SEND_ACT挪到列表末尾",
+            prop=4,
             severity="明显坏",
-            plan=Plan(
-                num_stages=2,
-                num_microbatches=1,
-                num_layer_groups=2,
-                produced_by="oracle_mutant_deadlock_obvious",
-                stages=[stage0, stage1],
-            ),
-            config=make_config(2, 1),
-            checker="validate_comm",
-            localize={"where": 0, "mb": 0, "op": "RECV_GRAD"},
-            localize_alts=(
-                {"where": 1, "mb": 0, "op": "RECV_ACT"},
-            ),  # 互等的任何一方
-            broken="stage 0 的第一个节点就是 RECV_GRAD，它等 stage 1 的 SEND_GRAD；而 stage 1 的第一个"
-            "节点是 RECV_ACT，它等 stage 0 的 SEND_ACT。两个 SEND 都排在对方等着的那个 RECV 后面，"
-            "第一轮就谁都动不了。配对、收早于消费、F 在 BW 之前，这些都还成立。",
-            catches="抓住“只静态配对、不做推进模拟”的检查器。每个 SEND 都有唯一的 RECV 对端，"
-            "comm_peer_stage 也互指，所以只查性质 5 的实现会放它过去。",
-            still_clean=(5, 6),
+            plan=plan,
+            config=make_config(2, 2),
+            checker="add_time_on_comm_plan",
+            localize={"where": 0, "mb": 0, "op": "BW"},
+            localize_any_op_at=((0, 0), (0, 1), (1, 0), (1, 1)),
+            broken="stage 0 上所有 SEND_ACT 都排在全部 BW 之后。stage 1 要算 F 就得等激活，"
+            "而激活要等 stage 0 把 BW 做完；stage 0 要算 BW 就得等 stage 1 回梯度。环。"
+            "收发配对、收早于消费、F 在 BW 之前**全都还成立**，所以只查结构的 pass 5 放它过去。",
+            catches="抓住“把通信那条依赖边连到 RECV 节点而不是连到消费者”的实现——那种实现在"
+            "非阻塞下会既放过真环、又在能跑的计划上报假环（12.3a）。也抓住干脆不建通信边的实现。",
+            still_clean=(1, 2, 3, 5, 6),
         )
     )
 
@@ -1241,8 +1449,8 @@ def build_mutants() -> list:
         )
     out.append(
         Mutant(
-            name="p7_刚好_只把一个SEND_ACT挪到它后面那个RECV_GRAD之后",
-            prop=7,
+            name="p4_刚好_非阻塞下一个SEND_ACT挪到它后面那个RECV_GRAD之后",
+            prop=4,
             severity="刚好坏一点",
             plan=Plan(
                 num_stages=2,
@@ -1252,23 +1460,20 @@ def build_mutants() -> list:
                 stages=[stage0, stage1],
             ),
             config=make_config(2, 2),
-            checker="validate_comm",
-            localize={"where": 0, "mb": 1, "op": "RECV_GRAD"},
-            localize_alts=(
-                {"where": 1, "mb": 0, "op": "SEND_GRAD"},
-                {"where": 1, "mb": 1, "op": "RECV_ACT"},
-            ),  # 互等的任何一方
+            checker="add_time_on_comm_plan",
+            localize={"where": 0, "mb": 1, "op": "BW"},
+            localize_any_op_at=((0, 1), (1, 1), (0, 0), (1, 0)),
             broken="stage 0 做完 F(mb1) 之后没有马上发激活，而是先挂上 RECV_GRAD(mb1)、做 BW(mb1)，"
-            "SEND_ACT(mb1) 排在它们后面。于是 stage 0 等 mb1 的梯度，而 stage 1 要算 mb1 的梯度就得先"
-            "收到 mb1 的激活——那个 SEND 被 stage 0 自己挡在后面。一个节点换个位置，收发配对、收早于"
-            "消费、F 在 BW 之前全都还成立。",
-            catches="抓住“把攒批里每一对都当成能立刻配上”的检查器，和干脆不做推进模拟的检查器。"
-            "**注意这份计划的计算节点部分（去掉收发）是无环的**，所以 pass 3 的那个模拟看不出问题："
-            "死锁完全来自收发节点的位置，只有 pass 5 能抓。"
-            "（卡里给的方向是“两个 stage 都先发后收”；实测在攒批语义下那样不死锁——连续的一段收发"
-            "进同一批一起挂上，批内先后无关。真正死锁要的是**中间插了一个计算节点把那一批切开**，"
-            "让该发的那个 SEND 落到下一批里。这一条按实测改成了现在这个构造。）",
-            still_clean=(5, 6),
+            "SEND_ACT(mb1) 排在它们后面。于是 stage 0 在 BW(mb1) 的消费点上等 mb1 的梯度，而 stage 1 "
+            "要算 mb1 的梯度就得先收到 mb1 的激活——那个 SEND 被 stage 0 自己挡在 BW(mb1) 后面。"
+            "一个节点换个位置，收发配对、收早于消费、F 在 BW 之前全都还成立。",
+            catches="抓住“通信那条边连到 RECV 节点而不是连到消费者”的实现，以及干脆不建通信边的"
+            "实现。**这份计划的计算节点部分（去掉收发）是无环的**（有自检把守），所以环完全来自"
+            "收发节点的位置——只有把那条边连对了才看得见。"
+            "（历史：这一条原来是“性质 7 / pass 5 死锁模拟”的反例。非阻塞之后 post 不再阻塞，"
+            "死锁退化成依赖环，按 12.3a 并进性质 4，拦它的变成 `add_time`。我在非阻塞语义下重验过"
+            "它**仍然**卡住：stage 0 停在 BW(mb1)、stage 1 停在 F(mb1)。）",
+            still_clean=(1, 2, 3, 5, 6),
         )
     )
 
@@ -1293,14 +1498,13 @@ def _naive_times(plan, config: GraphConfig):
     满足不了的断言，比不加更糟。不是给被测代码用的参考实现：`impl-a` 的 `add_time`
     自己算自己的。
 
-    模型按**决策表 4.12**：每个节点有自己的时长（计算节点取 `cost_f` / `cost_b`，通信
-    节点取那条链路的 `cost_comm`），链路代价**不**再挂在边上。前驱有三种：同 stage 的
-    上一个节点（程序序）、计算节点的数据前驱、`RECV` 配对的那个 `SEND`。
+    模型按**技术方案 12.3c**（非阻塞）：通信节点**时长为 0**（post 立刻返回），链路代价
+    **回到边上**——具体是「消费那个 `RECV` 的计算节点，不早于配对 `SEND` 的 `start` 加上
+    `cost_comm`」。前驱有三种：同 stage 的上一个节点（程序序）、计算节点的数据前驱、
+    以及上面那条传输约束。
 
-    注意这里取的是「`RECV` 等 `SEND` 跑完」这一种读法（于是一次跨 stage 传输一共花两个
-    `cost_comm`）。另一种读法是两头同时占 `[t, t+cost_comm]`（一共一个）。
-    `oracle_check_p8_times` 对两种都放行——它要求的是「不早于前驱的 end 加一个
-    `cost_comm`」这个**下界**，两种读法都满足。裁判不替实现选模型。
+    这只是**一个**满足 `oracle_check_p8_times` 的赋值，不是唯一的那个：第 4、5、6 条都是
+    下界，实现算得更保守（更晚）照样绿。裁判不替实现选模型。
     """
     plan = copy.deepcopy(plan)
     pos = {}
@@ -1323,7 +1527,7 @@ def _naive_times(plan, config: GraphConfig):
                 elif node.op is OpType.BW:
                     want = config.cost_b[s]
                 else:
-                    want = config.cost_comm[min(s, node.comm_peer_stage)]
+                    want = 0.0  # 12.3c 第 3 条：post 不占时间
                 start = 0.0
                 if k > 0:
                     start = max(start, seq[k - 1].end_time or 0.0)
@@ -1333,18 +1537,23 @@ def _naive_times(plan, config: GraphConfig):
                         ps, pk = pos[key]
                         pend = plan.stages[ps][pk].end_time
                         if pend is not None:
-                            # 跨 stage 时照旧加一个 cost_comm。带收发节点的计划里这是多算
-                            # 的（那两个节点自己的时长已经把链路代价算进去了），但**只有
-                            # 计算节点的计划里没人替它算**，而性质 8 对这种计划照样要求
-                            # 「不早于前驱的 end 加一个 cost_comm」。多算不影响任何断言：
-                            # 时长是精确比的，次序和数据依赖都是下界（`>=`）。
+                            # 跨 stage 时加一个 cost_comm（第 6 条那个与模型无关的锚点）。
+                            # 带收发节点的计划里这条也成立且不多算：通信节点时长为 0，
+                            # 链路代价是靠下面那条传输约束进来的。
                             extra = config.cost_comm[min(ps, s)] if ps != s else 0.0
                             start = max(start, pend + extra)
-                elif node.op.is_recv() and node.comm_pair_id in sends:
-                    ss, sk = sends[node.comm_pair_id]
-                    send_end = plan.stages[ss][sk].end_time
-                    if send_end is not None:
-                        start = max(start, send_end)
+                    # 第 5 条：消费某个 RECV 的计算节点，等「配对 SEND 的 start + cost_comm」。
+                    for recv in seq[:k]:
+                        if _consumer_index(seq, recv) != k:
+                            continue
+                        spot = sends.get(recv.comm_pair_id)
+                        if spot is None:
+                            continue
+                        ss, sk = spot
+                        send_start = plan.stages[ss][sk].start_time
+                        if send_start is None or ss == s:
+                            continue
+                        start = max(start, send_start + config.cost_comm[min(ss, s)])
                 if node.start_time is None or start > node.start_time:
                     node.start_time = start
                     node.end_time = start + want
@@ -1426,23 +1635,55 @@ def build_time_mutants() -> list:
         )
     )
 
+    # 「通信节点时长取 0」在 12.3c 之后是**正确**行为，所以原来那条反例作废了，换成下面
+    # 这两条：一条抓「还在按老模型给通信节点算 cost_comm 时长」，一条抓「消费者没等传输」。
     plan = copy.deepcopy(comm_base)
     hit = False
-    for seq in plan.stages:
+    for s, seq in enumerate(plan.stages):
         for node in seq:
-            if node.op.is_communication() and not hit:
-                node.end_time = node.start_time  # 时长变成 0
+            if node.op.is_communication() and node.comm_peer_stage is not None and not hit:
+                node.end_time = node.start_time + comm_config.cost_comm[min(s, node.comm_peer_stage)]
                 hit = True
     assert hit, "反例构造出错：没找到通信节点"
     out.append(
         (
-            "p8_刚好_一个通信节点的时长是0而不是cost_comm",
+            "p8_刚好_一个通信节点还按老模型占了cost_comm的时长",
             "刚好坏一点",
             plan,
             comm_config,
-            "只有一个通信节点的时长被改成 0，别的节点一个没动。",
-            "抓住“给通信节点填了时间、但时长取了 0 或者取了 cost_f”的实现。链路代价在新顺序下"
-            "就挂在这个时长上（决策表 4.12：不再是边上的权重），取错了整条时间线就看不出慢链路。",
+            "只有一个通信节点的时长是 cost_comm 而不是 0，别的节点一个没动。",
+            "抓住“还按会合点模型算时间”的实现。12.1 说 post 非阻塞、立刻返回，所以通信节点在"
+            "本 stage 的时间轴上不占时间；给它算一段时长等于把一个不存在的阻塞算进了墙钟，"
+            "而墙钟预测偏了，PR 8 拿它和实测对账就对不上。",
+        )
+    )
+
+    plan = copy.deepcopy(comm_base)
+    hit = False
+    for s, seq in enumerate(plan.stages):
+        for recv in seq:
+            if recv.op not in CONSUMER_OP or hit:
+                continue
+            spot = _consumer_index(seq, recv)
+            if spot is None:
+                continue
+            consumer = seq[spot]
+            # 把消费者提前到「配对 SEND 的 start」那一刻：省掉了整个传输时间。
+            consumer.start_time = consumer.start_time - COST_COMM
+            consumer.end_time = consumer.end_time - COST_COMM
+            hit = True
+    assert hit, "反例构造出错：没找到带消费者的 RECV"
+    out.append(
+        (
+            "p8_刚好_消费者没等传输就开始算",
+            "刚好坏一点",
+            plan,
+            comm_config,
+            "只有一个消费 RECV 的计算节点被提前了正好一个 cost_comm，于是它比「配对 SEND 的 "
+            "start 加链路耗时」还早。",
+            "抓住“通信节点时长改成 0 之后、忘了把链路代价挪到消费者那条约束上”的实现——那正是"
+            "12.3c 的第 3 条和第 5 条必须一起改的理由。只改第 3 条不改第 5 条，整条时间线会"
+            "凭空少掉每一次传输，墙钟预测全面偏乐观。",
         )
     )
     return out

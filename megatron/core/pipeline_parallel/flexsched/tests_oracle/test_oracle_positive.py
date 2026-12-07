@@ -76,7 +76,7 @@ class TestLegalPlansPassAllFivePasses(unittest.TestCase):
                 self.assertEqual(
                     [len(s) for s in first.stages], [len(s) for s in second.stages]
                 )
-                for prop in range(1, 8):
+                for prop in F.SHAPE_PROPERTY_IDS:
                     label, check = F.ORACLE_PROPERTIES[prop]
                     self.assertEqual([], check(second, config), label)
 

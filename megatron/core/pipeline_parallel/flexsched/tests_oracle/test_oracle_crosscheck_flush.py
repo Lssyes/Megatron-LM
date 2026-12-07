@@ -13,7 +13,8 @@ recv”决定 flush，两套判据漂移了，于是在 7 个调用点里关掉 
 * `flexsched.comm_flush.collect_batch(nodes, start, forward_only)` —— `impl-a` 写的，
   `add_time` 和 `validate_comm` 都用它，将来运行时也用它。
 * `oracle_fixtures.oracle_batch_indices(nodes, start)` —— 裁判自己那份，只从决策表 4.11
-  那一句推出来（连续的一段通信节点是一批），**我的性质 7 死锁模拟用的就是它**。
+  那一句推出来（连续的一段通信节点是一批）。**切批规则在非阻塞模型下没有变**（12.3b：
+  12.1 表第 4 行明写「仍然攒成一批 post」，变的只是「这一批不再是会合点」）。
 
 所以这不是「我自己的两份互相印证」：裁判这边只有一份，被测那边也只有一份
 （`tests/test_shared_flush_predicate.py` 扫全包断言 `def should_flush` 只有一处定义，
@@ -121,32 +122,37 @@ class TestBatchSplitAgrees(unittest.TestCase):
 
 
 class TestOracleHasOnlyOneBatchPredicate(unittest.TestCase):
-    """裁判这边确实只有一份切批判据——不然上面那些对账就是自说自话。"""
+    """裁判这边确实只有一份切批判据——不然上面那些对账就是自说自话。
 
-    def test_the_deadlock_simulation_uses_the_same_function(self):
-        """性质 7 的模拟必须调 `oracle_batch_indices`，不许另写一份。
+    原来这里是一条「替身」测试：把 `oracle_batch_indices` 换成替身，跑性质 7 的会合点
+    模拟，断言它真的调了那个函数。**那个模拟按 12.3a 已经整个删掉了**（非阻塞之后死锁
+    退化成依赖环），所以这条改成直接数定义处数。
 
-        做法：把 `oracle_batch_indices` 换成一个会炸的替身，再跑一遍死锁判定。
-        如果模拟里另有一份切批逻辑，它就不会炸——那条断言会告诉我们。
-        """
-        plan = F.canonical_comm_plan(4, 4)
-        real = F.oracle_batch_indices
-        calls = []
+    用 `ast` 而不是 `grep`：`grep 'def should_flush'` 在主干上能数出 6 处，看着像重复定义，
+    其实只有 1 处真的 `def`，另外 5 处在文档字符串、注释和按名字断言的测试里。**用 `ast`
+    才问出真答案**（决策表 4.14 的裁决和共用事实都记了这一条）。
+    """
 
-        def spy(nodes, start):
-            calls.append(start)
-            return real(nodes, start)
+    def test_the_referee_defines_its_batch_predicate_exactly_once(self):
+        import ast
+        import pathlib
 
-        F.oracle_batch_indices = spy
-        try:
-            F.oracle_check_p7_no_deadlock(plan)
-        finally:
-            F.oracle_batch_indices = real
-        self.assertNotEqual(
-            [],
-            calls,
-            "性质 7 的死锁模拟没有调 oracle_batch_indices，说明裁判这边有第二份切批"
-            "判据。那么上面的对账只证明了『impl-a 和我其中一份一致』，不足以钉死判据。",
+        here = pathlib.Path(__file__).resolve().parent
+        found = []
+        for path in sorted(here.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name == "oracle_batch_indices"
+                ):
+                    found.append("%s:%d" % (path.name, node.lineno))
+        self.assertEqual(
+            1,
+            len(found),
+            "裁判这边的切批判据应当只有一处 def，找到 %d 处：%s。"
+            "有两处就意味着和 impl-a 的 collect_batch 对账只证明了"
+            "『它和我其中一份一致』，钉不死判据。" % (len(found), found),
         )
 
 
