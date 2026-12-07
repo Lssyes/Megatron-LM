@@ -246,6 +246,23 @@ class TestWhereTheGateOpens(unittest.TestCase):
         self.assertTrue(G.gate_from_ratio(2, 9, (lo + top) / 2.0)[1])
         self.assertFalse(G.gate_from_ratio(2, 9, top + 2.0)[1])
 
+        # 上面那段 docstring 里的每个数都在这里被钉住（决策表 3.17：散文会漂、断言不会）。
+        # 我在卡 008 里正是因为 docstring 的例子和实际脱节被抓了一次，而那次**我写的时候
+        # 完全没有感觉**——所以这件事不能靠「下次注意」，只能靠把数放进断言。
+        self.assertAlmostEqual(0.927, lo, places=2)
+        self.assertAlmostEqual(1.31, top, places=2)
+        for ratio, gain_pct, should_pass in (
+            (0.90, 11.94, False),
+            (0.95, 13.14, True),
+            (1.31, 12.61, True),
+            (1.40, 12.20, False),
+            (6.00, 4.55, False),
+        ):
+            gain, passes = G.gate_from_ratio(2, 9, ratio)
+            with self.subTest(ratio=ratio):
+                self.assertAlmostEqual(gain_pct, gain * 100, places=1)
+                self.assertEqual(should_pass, passes)
+
     def test_which_cell_is_a_band_depends_on_the_noise_floor(self):
         """「带」这个形态**不会消失，它会搬家** —— 哪一格是带取决于门槛。
 
