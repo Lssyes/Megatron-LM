@@ -4,8 +4,8 @@
 
 格式（一行一个 JSON 对象）：
 
-* **第 1 行是 header**：``num_stages`` / ``num_microbatches`` / ``num_layer_groups``
-  / ``produced_by``，不多不少。
+* **第 1 行是 header**：见 `HEADER_FIELDS`。认不出来的字段一律报错；`HEADER_REQUIRED_FIELDS`
+  里的一个都不许少，`HEADER_OPTIONAL_FIELDS` 里的可以不写（见下）。
 * 之后**一行一个节点**，字段顺序固定（见 `NODE_FIELDS`），``None`` 的字段照样写出来。
 * 枚举写成它的**名字字符串**（``"F"`` / ``"SEND_ACT"``），不是序号。
 
@@ -16,6 +16,36 @@
 ``stage`` 归到 ``plan.stages[stage]`` 里，组内顺序就是文件里的先后顺序。
 
 出错一律抛 ``ValueError``，消息里带**行号**（从 1 数，header 是第 1 行）。
+
+**``max_in_flight_activations``：整行不写和写了个不合法的值，看着像，后果相反。**
+
+这个字段是这份计划**自己声明的在飞激活数上限**（技术方案 12.4；`graph.Plan` 的 docstring 是
+它的权威说明）。它是一条**安全性声明**——声明了就强制。所以**落盘格式把它丢掉的后果，正是它
+存在的理由反过来**："声明了上限"悄悄变成"没声明上限"，于是检查不拦（决策表 3.11）。
+`manual_plan` 整份计划就是从 jsonl 读进来的，首当其冲。
+
+于是读取器把下面三种情形分开。**写在这里是因为前两种和第三种看上去几乎一样**：
+
+==================  ==============================================================
+header 里的样子      读取器怎么做
+==================  ==============================================================
+**没有这个键**       取 ``None``，意思是这份计划**不声明上限**；老计划文件照读
+**键在，值 null**    取 ``None``，同上。`plan_to_jsonl` 写出来的就是这一种
+**键在，值不合法**   **报错**，不许静默退回 ``None``
+==================  ==============================================================
+
+* **"没有这个键"为什么合法**：这个字段进格式**之前**写出来的计划文件就是这样，要能照读；而
+  "不声明上限"本身就是它的一个合法取值（`graph.Plan` 里它的默认值正是 ``None``）。
+* **"值不合法"为什么必须报错**：静默退回 ``None`` 等于把用户**写坏了的一条安全性声明**悄悄
+  改读成"他没声明"。不合法指不是 ``>= 1`` 的整数：``0`` / ``-1`` / ``"4"`` / ``4.0`` /
+  ``true`` / ``[]`` 之类。
+* **``true`` 为什么也算不合法**：Python 里 ``bool`` 是 ``int`` 的子类，``json.loads`` 把
+  ``true`` 读成 ``True``，不单独挡掉就会变成上限 1——一个用户根本没写的数。
+
+**和决策表 3.11 第 3 条（"认识的字段缺失要报错"）的关系**：3.11 要防的是**丢掉一条已经做出
+的声明**。键不存在时没有任何声明被丢掉，所以这里的 ``None`` 是**格式写明的取值**，不是读取器
+悄悄补的默认。``num_stages`` 这类字段没有这种取值，缺了就是文件坏了——所以它们在
+`HEADER_REQUIRED_FIELDS` 里，缺了照旧报错。
 """
 
 from __future__ import annotations
@@ -26,8 +56,16 @@ from typing import Any
 
 from .graph import Node, OpType, Plan
 
-#: header 的字段，顺序固定。
-HEADER_FIELDS = ("num_stages", "num_microbatches", "num_layer_groups", "produced_by")
+#: header 里**一个都不许少**的字段，顺序固定。缺了就是文件坏了。
+HEADER_REQUIRED_FIELDS = ("num_stages", "num_microbatches", "num_layer_groups", "produced_by")
+
+#: header 里**可以整行不写**的字段：不写的意思是"这份计划不声明它"，读成 `graph.Plan` 的
+#: 默认值。见模块 docstring——"不写"和"写了个不合法的值"后果相反。
+HEADER_OPTIONAL_FIELDS = ("max_in_flight_activations",)
+
+#: header 认得的全部字段，顺序固定，必须覆盖 `graph.Plan` 除 ``stages`` 外的全部字段
+#: （有**闭合式**测试把守：`Plan` 一加字段这里不跟上就红）。写出去时一个不少，照这个顺序。
+HEADER_FIELDS = HEADER_REQUIRED_FIELDS + HEADER_OPTIONAL_FIELDS
 
 #: 节点的字段，顺序固定，必须和 `graph.Node` 的声明顺序一致（有测试把守）。
 NODE_FIELDS = (
@@ -64,18 +102,25 @@ def plan_to_jsonl(plan: Plan) -> str:
 
 
 def plan_from_jsonl(text: str) -> Plan:
-    """jsonl 文本 -> `Plan`。空白行跳过；其余不合格式一律报错。"""
+    """jsonl 文本 -> `Plan`。空白行跳过；其余不合格式一律报错。
+
+    ``max_in_flight_activations`` 那个键有三种情形，**"整行不写"和"写了个不合法的值"
+    看着像但后果相反**，详见模块 docstring 里那张表。
+    """
     rows = [(no, line) for no, line in enumerate(text.splitlines(), start=1) if line.strip()]
     if not rows:
         raise ValueError("计划是空的：第 1 行应当是 header")
 
     header_lineno, header_line = rows[0]
     header = _loads_object(header_line, header_lineno)
-    _check_keys(header, HEADER_FIELDS, header_lineno, "header")
+    _check_keys(header, HEADER_FIELDS, header_lineno, "header", required=HEADER_REQUIRED_FIELDS)
 
     num_stages = header["num_stages"]
     if not isinstance(num_stages, int) or num_stages < 1:
         raise ValueError(f"第 {header_lineno} 行 num_stages 必须是 >= 1 的整数，拿到 {num_stages!r}")
+
+    # 在读节点之前就把它校掉：header 坏了没必要再去解析几千行节点。
+    max_in_flight = _read_max_in_flight_activations(header, header_lineno)
 
     stages: list[list[Node]] = [[] for _ in range(num_stages)]
     for lineno, line in rows[1:]:
@@ -92,6 +137,7 @@ def plan_from_jsonl(text: str) -> Plan:
         num_layer_groups=header["num_layer_groups"],
         produced_by=header["produced_by"],
         stages=stages,
+        max_in_flight_activations=max_in_flight,
     )
 
 
@@ -118,14 +164,51 @@ def _loads_object(line: str, lineno: int) -> dict[str, Any]:
     return raw
 
 
-def _check_keys(raw: dict[str, Any], wanted: tuple[str, ...], lineno: int, what: str) -> None:
-    """字段必须不多不少，便于一眼看出手写的计划哪里写错了。"""
-    missing = [name for name in wanted if name not in raw]
+def _check_keys(
+    raw: dict[str, Any],
+    known: tuple[str, ...],
+    lineno: int,
+    what: str,
+    *,
+    required: tuple[str, ...] | None = None,
+) -> None:
+    """字段不许多；``required`` 里的不许少。便于一眼看出手写的计划哪里写错了。
+
+    ``required`` 不给就是 ``known`` 全部必填（节点就是这样，它没有可省的字段）。
+    """
+    if required is None:
+        required = known
+    missing = [name for name in required if name not in raw]
     if missing:
         raise ValueError(f"第 {lineno} 行 {what} 缺字段：{missing}")
-    unknown = [name for name in raw if name not in wanted]
+    unknown = [name for name in raw if name not in known]
     if unknown:
         raise ValueError(f"第 {lineno} 行 {what} 有不认识的字段：{unknown}")
+
+
+def _read_max_in_flight_activations(header: dict[str, Any], lineno: int) -> int | None:
+    """读 header 里的在飞激活上限。**键不存在**和**键存在但值不合法**是两件相反的事。
+
+    * 键不存在 / 值是 ``null`` -> ``None``，意思是"这份计划不声明上限"（合法，老计划
+      文件要能照读）。
+    * 值不是 ``>= 1`` 的整数 -> **报错**。不许静默退回 ``None``：一条写坏了的安全性
+      声明被读成"没声明"，正是决策表 3.11 要防的那件事。
+
+    ``bool`` 要单独挡掉：它是 ``int`` 的子类，``json.loads`` 把 ``true`` 读成 ``True``，
+    不拦就会变成上限 1——一个用户根本没写的数。
+    """
+    name = "max_in_flight_activations"
+    if name not in header:
+        return None
+    value = header[name]
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            f"第 {lineno} 行 {name} 必须是 >= 1 的整数，或者 null / 整行不写"
+            f"（那两种都表示这份计划不声明上限），拿到 {value!r}"
+        )
+    return value
 
 
 def _node_from_dict(raw: dict[str, Any], lineno: int) -> Node:
