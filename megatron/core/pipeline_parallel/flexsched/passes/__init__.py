@@ -12,11 +12,11 @@
 ====  ===================  ==============================================
 次序  模块                 自己定的规则写在哪
 ====  ===================  ==============================================
-1     `pre_validate.py`    七条静态规则（报错信息里的编号就是它们）
+1     `pre_validate.py`    七条静态规则 + 在飞激活峰值（12.4，第九条性质）
 2     `peer_stage.py`      为什么后继是把 `get_prev_key` 求逆得来的
 3     `comm_insert.py`     **插收发节点的"最早安全位置"规则**（4.11）
-4     `timing.py`          节点的时长、批的提交时刻、扫不动怎么分根因
-5     `comm_validate.py`   接收必须早于消费者（4.13）；攒批、配对、判死锁
+4     `timing.py`          非阻塞时间模型（post 不阻塞、等在消费点）
+5     `comm_validate.py`   纯结构三条：配对、接收早于消费者（4.13）、无孤立
 ====  ===================  ==============================================
 
 **代码和注释里一律按名字引用 pass，不按编号。** 编号只在这张表和接口文档第 9 节出现：
@@ -33,13 +33,14 @@ dataclass，`docs/接口.md` 第 3 节），返回的就是同一个对象，返
 from .comm_insert import insert_comm_nodes
 from .comm_validate import validate_comm
 from .peer_stage import add_peer_stage
-from .pre_validate import pre_validate
+from .pre_validate import in_flight_activation_peaks, pre_validate
 from .run import run_passes
 from .timing import add_time
 
 __all__ = [
     "add_peer_stage",
     "add_time",
+    "in_flight_activation_peaks",
     "insert_comm_nodes",
     "pre_validate",
     "run_passes",
