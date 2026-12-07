@@ -308,8 +308,12 @@ def _communication_action(node: Node, stage: int, num_stages: int) -> Action:
         OpType.RECV_GRAD: ActionKind.RECV_BACKWARD,
         OpType.SEND_GRAD: ActionKind.SEND_BACKWARD,
     }
-    # 每种通信节点打哪个 range：包住的是 `isend` / `irecv` 那一次调用本身，所以时长应当 ≈0
-    # （12.3c：通信节点时长 0）。不为零说明 post 被阻塞了，那是出事了。
+    # 每种通信节点打哪个 range：包住的是 `isend` / `irecv` 那一次调用本身。
+    # ⚠️ **这里原来写"时长应当 ≈0，不为零说明 post 被阻塞了，那是出事了"——反了。**
+    # 实测单次 post 中位 **~116 µs**（`gpu` 卡 019，2026-12-07，提交 `2f3986d16`，只跟踪
+    # nvtx），约一个 `F` 的 1.7%。**所以 ~116 µs 才是正常值，把它当故障才是误判。**
+    # 计时模型里通信节点时长仍记 0，那是一个**有界的建模选择**（界见 `marks.py` 第 6 节），
+    # 不是对 post 实际耗时的描述。
     range_ops = {
         OpType.RECV_ACT: marks.POST_RECV_ACT,
         OpType.SEND_ACT: marks.POST_SEND_ACT,
