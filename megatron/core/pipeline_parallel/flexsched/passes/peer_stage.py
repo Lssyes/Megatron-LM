@@ -36,8 +36,11 @@ from .errors import MissingDependencyError, PlanValidationError, fmt_key, locate
 def add_peer_stage(plan: Plan) -> Plan:
     """给每个计算节点填 `recv_peer_stage` / `send_peer_stage`，返回同一个 `plan`。
 
-    前驱找不到抛 `MissingDependencyError`；输入里有通信节点或有重复节点抛
-    `PlanValidationError`。
+    前驱找不到抛 `MissingDependencyError`；输入里有通信节点、有重复节点、或者
+    `layer_group` 越界，抛 `PlanValidationError`。
+
+    **报错一律说得出是哪个节点。** 下层 `get_prev_key` 的裸断言只有 `layer_group`，
+    这里会接住它补上 op 名、stage 号、微批号再抛（见 `_prev_key_of`）。
     """
     index = _build_index(plan)
     prev_of, succ_of = _link(plan, index)
@@ -93,7 +96,7 @@ def _link(plan: Plan, index):
     succ_of = {}
     for stage, nodes in enumerate(plan.stages):
         for index_in_stage, node in enumerate(nodes):
-            prev_key = node.get_prev_key(plan.num_layer_groups)
+            prev_key = _prev_key_of(plan, stage, index_in_stage, node)
             if prev_key is not None and prev_key not in index:
                 raise MissingDependencyError(
                     f"add_peer_stage：{locate(stage, index_in_stage, node)} 的前驱 "
@@ -104,6 +107,36 @@ def _link(plan: Plan, index):
             if prev_key is not None:
                 succ_of.setdefault(prev_key, []).append(node.key())
     return prev_of, succ_of
+
+
+def _prev_key_of(plan: Plan, stage: int, index_in_stage: int, node):
+    """调 `node.get_prev_key()`，**并把下层的裸断言换成带节点身份的报错**。
+
+    `graph.py` 里 `get_prev_key` 对 `layer_group` 越界的那条断言在它自己的层次上是对的：
+    它只拿到 `layer_group` 和 `n_layer_groups`，**本来就不知道这是哪个 op、哪个 stage、
+    哪个微批**。裸抛出去的消息长这样：
+
+        AssertionError: layer_group 越界：layer_group=9，n_layer_groups=4
+
+    人看了不知道该去改哪个节点。**补上下文是调用方的责任** —— 只有这里知道是哪个节点，
+    所以这里接住、补全、再抛。消息里带 op 名、stage 号、微批号和 layer_group 四样，
+    外加原始断言的原文（别人按老文本匹配也还能对上）。
+
+    类型换成 `PlanValidationError`（`ValueError` 的子类），和本 pass 其它静态错一致：
+    "`layer_group` 越界"就是一条计划写错了，和 `pre_validate` 规则 6 拦的是同一件事；
+    用 `raise ... from` 挂上原始断言，traceback 里仍然看得到它。
+    """
+    try:
+        return node.get_prev_key(plan.num_layer_groups)
+    except AssertionError as error:
+        raise PlanValidationError(
+            f"add_peer_stage：{node.op.name}(stage={stage}, mb={node.mb}, "
+            f"layer_group={node.layer_group}) 的 layer_group 超出层组总数"
+            f"（plan.num_layer_groups={plan.num_layer_groups}），"
+            f"推不出它的前驱。这个节点是 {locate(stage, index_in_stage, node)}。"
+            f"合法范围是 [0, {plan.num_layer_groups})。"
+            f"下层 get_prev_key 的原始断言：{error}"
+        ) from error
 
 
 def _other_stage(index, key, stage):
