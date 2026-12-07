@@ -97,9 +97,10 @@ class TestRoundTrip(unittest.TestCase):
     def test_fully_filled_plan_round_trips(self) -> None:
         """pass 填完字段之后的计划也要能原样转一圈。
 
-        这里的通信节点只用来核对**序列化**：通信节点的 ``layer_group`` 该取哪一个值，
-        是插收发节点那个 pass 的事，还没定（见 `docs/接口.md` 的"待定"一节），所以本
-        测试不对它的取值作任何断言。
+        本测试只核对**序列化**，不对调度语义作断言。但下面的通信节点照决策表 4.8 取值，
+        免得被当成反例抄走：通信节点的 ``layer_group`` 取它在**本 stage** 上相邻的那个计算
+        节点的——所以 stage 0 的 ``SEND_ACT`` 取产出它的 ``F`` 的 0，stage 1 的 ``RECV_ACT``
+        取消费它的 ``F`` 的 1。一对收发靠 ``comm_pair_id`` 配对，不靠 ``NodeKey`` 相等。
         """
         plan = Plan(
             num_stages=2,
@@ -133,7 +134,7 @@ class TestRoundTrip(unittest.TestCase):
                         op=OpType.RECV_ACT,
                         stage=1,
                         mb=0,
-                        layer_group=0,
+                        layer_group=1,
                         comm_peer_stage=0,
                         comm_pair_id=0,
                         start_time=1.0,

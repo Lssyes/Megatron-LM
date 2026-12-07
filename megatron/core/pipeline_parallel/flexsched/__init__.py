@@ -15,8 +15,13 @@
 目录 ``上游改动清单.md``。
 """
 
+from .expander import expand_launch_counts, validate_launch_counts
 from .graph import GraphConfig, Node, NodeKey, OpType, Plan
 from .plan_io import plan_from_jsonl, plan_to_jsonl, read_plan, write_plan
+from .registry import SCHEDULERS, PlanScheduler, Scheduler, build_plan, get_scheduler, register
+
+# 放在最后：导入内置调度器就等于把它们注册上，而注册要先有 registry。
+from . import schedulers  # noqa: E402  # isort: skip
 
 __all__ = [
     "GraphConfig",
@@ -24,8 +29,17 @@ __all__ = [
     "NodeKey",
     "OpType",
     "Plan",
+    "PlanScheduler",
+    "SCHEDULERS",
+    "Scheduler",
+    "build_plan",
+    "expand_launch_counts",
+    "get_scheduler",
     "plan_from_jsonl",
     "plan_to_jsonl",
     "read_plan",
+    "register",
+    "schedulers",
+    "validate_launch_counts",
     "write_plan",
 ]
