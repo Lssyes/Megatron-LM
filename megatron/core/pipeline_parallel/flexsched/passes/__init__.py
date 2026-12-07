@@ -28,9 +28,14 @@ dataclass，`docs/接口.md` 第 3 节），返回的就是同一个对象，返
 
 攒批的 flush 判据不在本子包里，在 `flexsched/comm_flush.py`：**检查器和运行时必须调
 同一个那一份**（决策表 4.7）。
+
+`add_time` 扫不动时抛的 `DependencyCycleError` 带一个 `kind` 字段（`StallKind`，三个值：
+死锁 / 纯依赖环 / 不可达）。**那是接口契约**（决策表 4.21），所以从本子包导出；具体的
+报错措辞不是契约（4.14）。枚举值和判定条件见 `docs/接口.md` 第 9.2.1 节。
 """
 
 from .comm_insert import insert_comm_nodes
+from .errors import StallKind
 from .comm_validate import validate_comm
 from .peer_stage import add_peer_stage
 from .pre_validate import in_flight_activation_peaks, pre_validate
@@ -38,6 +43,7 @@ from .run import run_passes
 from .timing import add_time
 
 __all__ = [
+    "StallKind",
     "add_peer_stage",
     "add_time",
     "in_flight_activation_peaks",
