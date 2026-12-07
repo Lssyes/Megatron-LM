@@ -515,5 +515,50 @@ class TailWaitTableTest(unittest.TestCase):
         self.assertIn("marks.WAIT_SEND_GRAD", executor_source())
 
 
+class TheExpectedMagnitudesCarryProvenanceTest(unittest.TestCase):
+    """`marks` 那张表里的"预期时长"必须是**带出处的实测值**，不能是猜的量级。
+
+    **为什么这是载重的**（3.17 窄版）：那一栏在告诉读图的人**该预期什么**。写错了，
+    下一个人测出**正确**的值会以为自己测错了——那不是"少一条信息"，是**主动误报**
+    （3.27a）。本仓库已经有过这个病例：那张表原来把 ``POST_*`` 写成"≈0，不为零才是出事了"，
+    而实测单次 post 中位 ~116 µs。
+
+    还有一个具体的坑要钉住：**同一提交上两跑的 POST 中位不同**——`-t nvtx,cuda,nccl` 那跑是
+    135.75 µs，其中约 19.8 µs 是 API 跟踪自身的开销；只跟踪 nvtx 那跑是 115.98 µs。
+    **算模型要用 116，不是 136**，所以这里断言文档里把这件事说清了。
+    """
+
+    def setUp(self) -> None:
+        self.source = pathlib.Path(marks.__file__).read_text(encoding="utf-8")
+
+    def test_post_is_no_longer_described_as_about_zero(self) -> None:
+        table = self.source.split("## 二、")[0]
+        # 原来那一行以 "``SEND_ACT``          ≈0" 结尾；只查那个尾巴，不抄整行。
+        self.assertNotIn("``SEND_ACT``          ≈0", table)
+        for claim in ("~116 µs", "~8.3 µs"):
+            with self.subTest(claim=claim):
+                self.assertIn(claim, table)
+
+    def test_the_measurements_name_their_source(self) -> None:
+        for mark in ("卡 019", "2f3986d16", "只跟踪 nvtx"):
+            with self.subTest(mark=mark):
+                self.assertIn(mark, self.source)
+
+    def test_the_trace_inflated_number_is_marked_as_such(self) -> None:
+        """136 可以出现，但必须连着"别拿它算模型"一起出现。"""
+        self.assertIn("135.75", self.source)
+        self.assertIn("不要用 136", self.source)
+
+    def test_unmeasured_splits_say_so(self) -> None:
+        """没分别测过的拆分写"未测"，不写一个猜的量级。"""
+        self.assertIn("未测", self.source)
+
+    def test_the_model_bound_is_stated_with_both_uses_separated(self) -> None:
+        """那个 0 的偏差界要在，而且"闸"和"绝对 makespan"两种用法要分开说。"""
+        for claim in ("0.19", "1.05%", "1.6 pp", "12.6 pp"):
+            with self.subTest(claim=claim):
+                self.assertIn(claim, self.source)
+
+
 if __name__ == "__main__":
     unittest.main()

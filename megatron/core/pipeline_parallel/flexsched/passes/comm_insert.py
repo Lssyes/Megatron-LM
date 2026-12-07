@@ -57,10 +57,9 @@
 * 而那份梯度要等 stage 1 做完 `BW(mb0)`，stage 1 又卡在等 `RECV_ACT(mb1)` ——
   那正是 stage 0 还没发出去的东西。两边互等。
 
-而"紧挨在消费者之前"这个位置恰好同时拿到了攒批的好处：它会和紧挨在前面的那一串通信
-节点被 `should_flush` 聚成**同一批**（`should_flush` 对发送节点不触发第 2 条判据），
-于是 1F1B 稳态里 `SEND_ACT(mb_k)` 和 `RECV_GRAD(mb_{k-w})` 正好合成一次
-`batch_isend_irecv` —— 和上游 Megatron 1F1B 把 send-forward / recv-backward 融在一起
+而"紧挨在消费者之前"这个位置，在**阻塞攒批**那个模型下还顺带拿到一个好处：它会和紧挨在前面
+的那一串通信节点聚成同一批，于是 1F1B 稳态里 `SEND_ACT(mb_k)` 和 `RECV_GRAD(mb_{k-w})` 合成
+一次 `batch_isend_irecv` —— 和上游 Megatron 1F1B 把 send-forward / recv-backward 融在一起
 发是同一个形状。少开 p2p kernel 这个目的达到了，"提前挂上和计算重叠"则要等运行时把
 flush 做成非阻塞（提交完拿着 handle、真要用那个张量时才 wait）才有意义；那是运行时的
 语义，不是本 pass 能单方面决定的事（决策表 4.11 把这笔账记在运行时和时间线那两步）。
