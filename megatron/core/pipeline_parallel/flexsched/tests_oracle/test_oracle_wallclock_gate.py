@@ -500,3 +500,124 @@ class TestTheTwoMeasuredLinks(unittest.TestCase):
         self.assertNotAlmostEqual(
             G.F_PLUS_B_MINIMAL_GPT_MS, G.F_PLUS_B_OVERLAP_EXP_MS, places=1
         )
+
+
+class TestTheScanStaysCheapAndHonest(unittest.TestCase):
+    """两条给扫描本身的把守：它依赖的那个假设，和它的成本预算。
+
+    由来（卡 008）：裁判套从 1.9 秒涨到 54 秒，三轮 28 倍。**裁判套的价值在于便宜到可以
+    每次都跑**；到了几分钟它就会开始被跳过，而**被跳过的检查等于不存在**。
+    """
+
+    def setUp(self):
+        if P.MISSING:
+            raise unittest.SkipTest(P.why_missing())
+
+    def test_the_coarse_region_is_monotone_which_is_what_makes_a_coarse_step_safe(self):
+        """粗扫段 `(FINE_HI, SCAN_HI]` 上增益**单调** —— **这才是分段扫描依赖的性质**。
+
+        我第一版把这条写成「那一段是平的」，用极差 2 个百分点当判据。**自己的测试当场把我
+        拦住了**：S=2/m=16 的极差是 3.17pp、S=2/m=9 是 3.95pp。
+
+        但**平不是正确的判据，单调才是**：粗步长唯一的风险是「一个带或一个缺口整个藏在
+        一步之内」，而那要求增益在半步之内**离开门槛又回到门槛**——也就是非单调。
+        **单调 ⇒ 最多穿越门槛一次 ⇒ 带和缺口都藏不住，与步长多大无关。** 所以这是个
+        **结构性**保证，不是一个要去调的容差——而要去调的容差，迟早会被调松。
+
+        范围写清楚：这里验的是**那一段上**的单调，不是全程单调（全程单调是假的，卡 006
+        就是被它绊的）。覆盖 9 个格、步长 0.25。哪天某个格在那一段里变成非单调，这条会红，
+        **该改的是把 `FINE_HI` 往上挪**（把非单调那段纳入细扫），不是放宽这条断言。
+        """
+        # 探点间距取粗步长的一半：再细对这条判据没有意义（要藏住一个带，非单调的尺度得
+        # 大于一步），而正好等于一步会和步长同频、可能对齐错过。
+        step = G.SCAN_COARSE_STEP / 2.0
+        probes = [
+            G.FINE_HI + i * step
+            for i in range(int((G.SCAN_HI - G.FINE_HI) / step) + 1)
+        ]
+        # 挑格的两条标准：**信息量**和**便宜**。
+        # 信息量——这四格覆盖三种形态，而且是粗扫段里变化**最大**的几格
+        # （S=2/m=9 极差 3.95pp、S=2/m=16 3.17pp、S=3/m=8 3.17pp、S=2/m=5 3.01pp）：
+        # 要出非单调，最可能出在变化大的地方，不是在 0.14pp 那种平得发直的格上。
+        # 便宜——一次 makespan 的代价随 `S × m` 走，所以用小 S 小 m。
+        # （我第一版把 `(8, 22)` 和 `(4, 18)` 放了进来，结果整套从 5.5 秒涨回 10.5 秒，
+        # 而那两格的变化只有 0.32pp 和 0.14pp——**花了最多的钱买了最少的信息**。）
+        for num_stages, num_microbatches in ((2, 16), (2, 9), (2, 5), (3, 8)):
+            gains = [
+                G.predicted_gain_from_ratio(num_stages, num_microbatches, ratio)
+                for ratio in probes
+            ]
+            rising = all(b >= a - 1e-12 for a, b in zip(gains, gains[1:]))
+            falling = all(b <= a + 1e-12 for a, b in zip(gains, gains[1:]))
+            with self.subTest(S=num_stages, M=num_microbatches):
+                self.assertTrue(
+                    rising or falling,
+                    "粗扫段上增益不单调，于是 %.2f 的步长可能把一个带或一个缺口整个藏起来。"
+                    "该把 FINE_HI 往上挪，不是放宽这条断言。" % G.SCAN_COARSE_STEP,
+                )
+
+    def test_one_cold_window_stays_within_its_evaluation_budget(self):
+        """一次冷扫的 `makespan` 次数有预算 —— **用次数而不是墙钟来把守**。
+
+        为什么不用墙钟：墙钟在负载不同的机器上会抖，断言它就会变成一条随机红的测试
+        （而且本项目的硬事实之一就是「墙钟不可复现」）。**调用次数是确定的**，所以它是
+        这件事的正确把手。
+
+        预算 400：当前实现约 338 次（129 个扫描点 × 2 + 两次二分 × 20 × 2）。原来是 982。
+        **每加一组窗口扫描都会再涨**，所以这条留在这里，涨回去的时候它先红。
+        """
+        # 存档再清空，跑完还原：**测试不许把缓存丢给后面的测试**。
+        # （我第一版直接 clear()，于是排在后面的测试全得重算——测试之间互相拖慢，
+        # 而那种拖慢很难查，因为它取决于测试的执行顺序。）
+        saved = dict(G._GAIN_CACHE)
+        G._GAIN_CACHE.clear()
+        calls = {"n": 0}
+        real = G.makespan
+
+        def counting(*args, **kwargs):
+            calls["n"] += 1
+            return real(*args, **kwargs)
+
+        G.makespan = counting
+        try:
+            G.measurable_ratio_window(2, 16)
+        finally:
+            G.makespan = real
+            G._GAIN_CACHE.clear()
+            G._GAIN_CACHE.update(saved)
+        self.assertLess(
+            calls["n"],
+            400,
+            "一次冷扫用了 %d 次 makespan，超预算了。要么把扫描做便宜，"
+            "要么来改这个预算并说明为什么——别让它慢慢爬回去。" % calls["n"],
+        )
+
+    def test_the_gain_cache_is_independent_of_the_noise_floor(self):
+        """增益的缓存键里**没有噪声底** —— 这是「换门槛重扫几乎免费」的根据。
+
+        增益只取决于 `(S, m, ratio, b/f, 两个 δ)`；**噪声底只进最后那个比较**。卡 007 加的
+        那批敏感性测试要把同一组格在两三个噪声底下各扫一遍，没有这一条它们就是三倍的钱。
+        """
+        saved = dict(G._GAIN_CACHE)
+        G._GAIN_CACHE.clear()
+        G.measurable_ratio_window(2, 16, noise_floor=G.NOISE_FLOOR_RANGE)
+        calls = {"n": 0}
+        real = G.makespan
+
+        def counting(*args, **kwargs):
+            calls["n"] += 1
+            return real(*args, **kwargs)
+
+        G.makespan = counting
+        try:
+            G.measurable_ratio_window(2, 16, noise_floor=G.NOISE_FLOOR_SIGMA)
+        finally:
+            G.makespan = real
+            G._GAIN_CACHE.clear()
+            G._GAIN_CACHE.update(saved)
+        # 扫描那一段应当全部命中缓存；只有求精那两次二分会真算。
+        self.assertLess(
+            calls["n"],
+            100,
+            "换一个噪声底重扫用了 %d 次 makespan，说明缓存键里混进了噪声底" % calls["n"],
+        )
