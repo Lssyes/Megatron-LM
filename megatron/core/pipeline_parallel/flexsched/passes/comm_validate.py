@@ -1,9 +1,32 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # Portions derived from sail-sg/zero-bubble-pipeline-parallelism (BSD-3-Clause).
 
-"""pass 5：`validate_comm` —— 多 stage 一起推进，证明这份计划不会通信死锁。
+"""pass 5：`validate_comm` —— 查收发的位置，再证明这份计划不会通信死锁。
 
-模型（任务卡第 7 步）：
+两件事，顺序是定死的：**先查位置，再模拟**。位置错了就先报位置，因为那是更基本、
+报错也更好读的问题。
+
+一、每个 `RECV_*` 必须排在消费它的计算节点之前（决策表 4.13）
+-------------------------------------------------------------
+
+消费者按决策表 4.8 定位：**同一个 stage、同一个 `mb`、同一个 `layer_group`**，
+`RECV_ACT` 的消费者是 `F`，`RECV_GRAD` 的消费者是 `BW`。
+
+两种都报错：
+
+* 消费者在这个接收**后面**（接收挂晚了）；
+* 本 stage 上**根本没有**这个消费者（一个没人用的接收同样是 bug）。
+
+为什么必须有人查这条：文档只要求 pass 4"插对"，而 pass 5 原来只管配对消解，于是这条
+性质**没有被指派给任何 pass** —— pass 4 插错了没有任何检查会说话，而运行时是哑执行器，
+前向会去读一份还没到的激活，**bf16 下未必看得出来**。这类静默错误最难查。
+缺口是 `oracle` 独立写裁判套时发现的（决策表 4.13）。
+
+发送节点这边不查对称的那条：`SEND_*` 的位置由 pass 4 定成"紧跟在产出它的计算节点
+之后"，产出者在它前面；这条由 pass 4 自己的测试把守。
+
+二、死锁模拟
+------------
 
 * 每个 stage 一个游标，按列表顺序往前走。
 * 计算节点直接走过（它们的依赖已经由 pass 1/2/3 把守）。
@@ -29,16 +52,59 @@
 from __future__ import annotations
 
 from .. import comm_flush
-from ..graph import Plan
-from .errors import CommDeadlockError, locate
+from ..graph import OpType, Plan
+from .errors import CommDeadlockError, PlanValidationError, locate
 
 # 计划描述的是训练（有反向）。只做前向是运行时那一趟的事，和计划本身无关，所以这里
 # 固定按 forward_only=False 模拟 —— 这也是保守的那一侧：前向-only 时通信节点更少。
 _FORWARD_ONLY = False
 
+# 一个接收的消费者是哪种 op（决策表 4.8：接收节点的 layer_group 就是消费者的）。
+_CONSUMER_OP = {OpType.RECV_ACT: OpType.F, OpType.RECV_GRAD: OpType.BW}
+
 
 def validate_comm(plan: Plan) -> Plan:
-    """模拟收发配对；配不上就抛 `CommDeadlockError`。不改任何字段。"""
+    """先查接收的位置，再模拟收发配对。不改任何字段。
+
+    接收挂晚了或者没人用，抛 `PlanValidationError`；配不上抛 `CommDeadlockError`。
+    """
+    _check_recv_precedes_consumer(plan)
+    return _simulate(plan)
+
+
+def _check_recv_precedes_consumer(plan: Plan) -> None:
+    """每个 `RECV_*` 都必须排在消费它的计算节点之前（决策表 4.13）。"""
+    for stage, nodes in enumerate(plan.stages):
+        consumers = {}
+        for position, node in enumerate(nodes):
+            if node.op.is_computation():
+                consumers.setdefault((node.op, node.layer_group, node.mb), position)
+        for position, node in enumerate(nodes):
+            if not node.op.is_recv():
+                continue
+            wanted = (_CONSUMER_OP[node.op], node.layer_group, node.mb)
+            where = locate(stage, position, node)
+            consumer_position = consumers.get(wanted)
+            if consumer_position is None:
+                raise PlanValidationError(
+                    f"validate_comm：{where} 收来的数据没有人用 —— stage {stage} 上找不到 "
+                    f"op={wanted[0].name}, layer_group={node.layer_group}, mb={node.mb} 的"
+                    f"计算节点（comm_pair_id={node.comm_pair_id}）。"
+                    f"消费者按决策表 4.8 定位：同 stage、同 layer_group、同 mb"
+                )
+            if consumer_position < position:
+                consumer = nodes[consumer_position]
+                raise PlanValidationError(
+                    f"validate_comm：{where} 排在消费它的计算节点"
+                    f"{locate(stage, consumer_position, consumer)}**之后**"
+                    f"（comm_pair_id={node.comm_pair_id}）。接收必须排在消费它的计算节点"
+                    f"之前，否则运行时会去读一份还没到的数据 —— 运行时是哑执行器，不会"
+                    f"替你等（决策表 4.13）"
+                )
+
+
+def _simulate(plan: Plan) -> Plan:
+    """多 stage 一起推进，按 `comm_pair_id` 配对消解；配不上就抛 `CommDeadlockError`。"""
     stage_count = len(plan.stages)
     cursors = [0] * stage_count
     posted = [[] for _ in range(stage_count)]  # 已发出、还没配上的通信节点

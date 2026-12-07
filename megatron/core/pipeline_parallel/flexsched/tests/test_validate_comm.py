@@ -20,7 +20,7 @@ from flexsched.passes import (
     run_passes,
     validate_comm,
 )
-from flexsched.passes.errors import CommDeadlockError
+from flexsched.passes.errors import CommDeadlockError, PlanValidationError
 
 SHAPES = [(s, m) for s in (1, 2, 4) for m in (1, 2, 8)]
 
@@ -82,69 +82,130 @@ class ValidateCommNegativeTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             validate_comm(plan)
 
-    def test_opposite_order_on_the_two_stages_deadlocks(self):
-        """两个 stage 把两次传输的次序排反了，各自卡在对方还没发出的那一个上。
+    def test_swapping_send_and_recv_on_one_stage_deadlocks(self):
+        """把 stage 0 的 `SEND_ACT` 和 `RECV_GRAD` 调个顺序就死锁。
 
-        stage 0 先挂 pair 1 的接收，而 pair 1 的发送在 stage 1 的最后；
-        stage 1 先挂 pair 0 的接收，而 pair 0 的发送在 stage 0 的最后。两边互等。
+        正确的 1F1B(2, 1) 里 stage 0 是 `F SEND_ACT RECV_GRAD BW`：那两个通信节点进
+        **同一批**，一起挂上就都配上了（见下一条测试）。调成 `F RECV_GRAD SEND_ACT BW`
+        之后，`should_flush` 在 `RECV_GRAD` 处就切开了这一批 —— 因为下一个计算节点
+        `BW` 正要用它 —— 于是 stage 0 先阻塞在"等梯度"上，而那份梯度要 stage 1 做完
+        `BW` 才有；stage 1 却卡在"等激活"，正是 stage 0 还没发出的东西。
 
-        中间那个计算节点是必须的：没有它，两个通信节点会被 `should_flush` 攒进同一批，
-        一起发出去就配上了 —— 攒批本身就是为了救这种次序。
+        这正是决策表 4.11 说的：**批内的先后不影响结果，改变批的切分才会死锁。**
         """
         stages = [
             [
-                fx.comm_node(OpType.RECV_GRAD, stage=0, mb=0, layer_group=0,
-                             comm_peer_stage=1, comm_pair_id=1),
                 _computation(OpType.F, 0, 0, 0),
-                fx.comm_node(OpType.SEND_ACT, stage=0, mb=0, layer_group=0,
+                fx.comm_node(OpType.RECV_GRAD, stage=0, mb=0, layer_group=0,
                              comm_peer_stage=1, comm_pair_id=0),
+                fx.comm_node(OpType.SEND_ACT, stage=0, mb=0, layer_group=0,
+                             comm_peer_stage=1, comm_pair_id=1),
+                _computation(OpType.BW, 0, 0, 0),
             ],
             [
                 fx.comm_node(OpType.RECV_ACT, stage=1, mb=0, layer_group=1,
-                             comm_peer_stage=0, comm_pair_id=0),
-                _computation(OpType.F, 1, 0, 1),
-                fx.comm_node(OpType.SEND_GRAD, stage=1, mb=0, layer_group=1,
                              comm_peer_stage=0, comm_pair_id=1),
+                _computation(OpType.F, 1, 0, 1),
+                _computation(OpType.BW, 1, 0, 1),
+                fx.comm_node(OpType.SEND_GRAD, stage=1, mb=0, layer_group=1,
+                             comm_peer_stage=0, comm_pair_id=0),
             ],
         ]
         plan = Plan(
             num_stages=2,
             num_microbatches=1,
             num_layer_groups=2,
-            produced_by="手写：两个 stage 的收发顺序相反",
+            produced_by="手写：stage 0 的发和收调了个顺序",
             stages=stages,
         )
         with self.assertRaises(CommDeadlockError) as caught:
             validate_comm(plan)
         message = str(caught.exception)
-        self.assertIn("comm_pair_id=1（本端 op=RECV_GRAD", message)
-        self.assertIn("comm_pair_id=0（本端 op=RECV_ACT", message)
+        self.assertIn("comm_pair_id=0（本端 op=RECV_GRAD", message)
+        self.assertIn("comm_pair_id=1（本端 op=RECV_ACT", message)
         self.assertIn("对端还没发出", message)
 
-    def test_batching_rescues_the_same_two_transfers_when_they_are_adjacent(self):
-        # 和上一条同样两次传输，只是中间没有计算节点：攒成一批就配上了，不死锁。
+    def test_both_stages_sending_before_receiving_is_not_a_deadlock(self):
+        """两个 stage 都"先发后收"**不**死锁 —— 这条是 `oracle` 独立证明的。
+
+        两个通信节点连在一起，`should_flush` 把它们攒进同一批；一批是一次
+        `batch_isend_irecv`，**批内的先后与结果无关**，所以两边一起挂上就都配上了。
+        监工原来给 `oracle` 那张卡里拿这个构造当死锁例子，是错的（决策表 4.11）。
+        """
         stages = [
             [
-                fx.comm_node(OpType.RECV_GRAD, stage=0, mb=0, layer_group=0,
-                             comm_peer_stage=1, comm_pair_id=1),
                 fx.comm_node(OpType.SEND_ACT, stage=0, mb=0, layer_group=0,
+                             comm_peer_stage=1, comm_pair_id=1),
+                fx.comm_node(OpType.RECV_GRAD, stage=0, mb=0, layer_group=0,
                              comm_peer_stage=1, comm_pair_id=0),
+                _computation(OpType.BW, 0, 0, 0),
             ],
             [
-                fx.comm_node(OpType.RECV_ACT, stage=1, mb=0, layer_group=1,
-                             comm_peer_stage=0, comm_pair_id=0),
                 fx.comm_node(OpType.SEND_GRAD, stage=1, mb=0, layer_group=1,
+                             comm_peer_stage=0, comm_pair_id=0),
+                fx.comm_node(OpType.RECV_ACT, stage=1, mb=0, layer_group=1,
                              comm_peer_stage=0, comm_pair_id=1),
+                _computation(OpType.F, 1, 0, 1),
             ],
         ]
         plan = Plan(
             num_stages=2,
             num_microbatches=1,
             num_layer_groups=2,
-            produced_by="手写：同样两次传输，攒进同一批",
+            produced_by="手写：两个 stage 都先发后收",
             stages=stages,
         )
         self.assertIs(validate_comm(plan), plan)
+
+    def test_a_recv_after_its_consumer_is_caught(self):
+        # 决策表 4.13：把接收挪到消费它的计算节点之后 —— 运行时会去读一份还没到的激活。
+        plan = _full_plan(2, 2)
+        nodes = plan.stages[1]
+        recv = next(n for n in nodes if n.op is OpType.RECV_ACT and n.mb == 0)
+        consumer = fx.find(plan, 1, OpType.F, 0)
+        nodes.remove(recv)
+        nodes.insert(fx.index_of(plan, 1, consumer) + 1, recv)
+        with self.assertRaises(PlanValidationError) as caught:
+            validate_comm(plan)
+        message = str(caught.exception)
+        self.assertIn("op=RECV_ACT, mb=0", message)
+        self.assertIn("之后", message)
+        self.assertIn(f"comm_pair_id={recv.comm_pair_id}", message)
+        self.assertIn("哑执行器", message)
+
+    def test_a_recv_nobody_consumes_is_caught(self):
+        # 没人用的接收同样是 bug：这里把消费它的那个前向删掉。
+        plan = _full_plan(2, 2)
+        recv = next(n for n in plan.stages[1] if n.op is OpType.RECV_ACT and n.mb == 1)
+        plan.stages[1].remove(fx.find(plan, 1, OpType.F, 1))
+        with self.assertRaises(PlanValidationError) as caught:
+            validate_comm(plan)
+        message = str(caught.exception)
+        self.assertIn("没有人用", message)
+        self.assertIn("op=F, layer_group=1, mb=1", message)
+        self.assertIn(f"comm_pair_id={recv.comm_pair_id}", message)
+
+    def test_a_recv_grad_without_its_backward_is_caught(self):
+        plan = _full_plan(2, 2)
+        plan.stages[0].remove(fx.find(plan, 0, OpType.BW, 0))
+        with self.assertRaises(PlanValidationError) as caught:
+            validate_comm(plan)
+        self.assertIn("op=BW, layer_group=0, mb=0", str(caught.exception))
+
+    def test_the_position_check_is_a_value_error_not_a_deadlock(self):
+        # 位置错是静态问题，不该报成死锁：类型要分得清。
+        plan = _full_plan(2, 1)
+        plan.stages[1].remove(fx.find(plan, 1, OpType.F, 0))
+        with self.assertRaises(ValueError):
+            validate_comm(plan)
+        with self.assertRaises(PlanValidationError):
+            validate_comm(plan)
+
+    def test_every_shape_passes_the_position_check(self):
+        for num_stages, num_microbatches in SHAPES:
+            with self.subTest(num_stages=num_stages, num_microbatches=num_microbatches):
+                plan = _full_plan(num_stages, num_microbatches)
+                self.assertIs(validate_comm(plan), plan)
 
     def test_peer_stage_that_does_not_point_back(self):
         plan = _full_plan(2, 1)
