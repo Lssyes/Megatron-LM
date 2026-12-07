@@ -7,45 +7,11 @@ from __future__ import annotations
 import unittest
 
 import plan_fixtures as fx
-from flexsched.graph import GraphConfig, Node, OpType, Plan
+from flexsched.graph import GraphConfig, OpType
 from flexsched.passes import add_peer_stage, add_time, pre_validate
 from flexsched.passes.errors import DependencyCycleError, PlanValidationError
 
 SHAPES = [(s, m) for s in (1, 2, 4) for m in (1, 2, 8)]
-
-
-def _cycle_plan() -> Plan:
-    """一份有依赖环、但 pass 1 和 pass 2 都查不出来的计划。
-
-    两个 stage、两个微批。stage 1 把 mb=1 的前向排到 mb=0 的前面，于是：
-
-    * stage 0 卡在 BW(0, mb0)：它等 stage 1 的 BW(1, mb0)；
-    * stage 1 卡在 F(1, mb1)：它等 stage 0 的 F(0, mb1)，而那个排在 BW(0, mb0) 后面。
-
-    两边互等 —— 环。pass 1 查不出来（每个 (layer_group, mb) 的 F、BW 各恰好一次，而且
-    每个 stage 内 F 都在 BW 之前），pass 2 也查不出来（所有前驱都在）。
-    """
-    stages = [
-        [
-            Node(op=OpType.F, stage=0, mb=0, layer_group=0),
-            Node(op=OpType.BW, stage=0, mb=0, layer_group=0),
-            Node(op=OpType.F, stage=0, mb=1, layer_group=0),
-            Node(op=OpType.BW, stage=0, mb=1, layer_group=0),
-        ],
-        [
-            Node(op=OpType.F, stage=1, mb=1, layer_group=1),
-            Node(op=OpType.F, stage=1, mb=0, layer_group=1),
-            Node(op=OpType.BW, stage=1, mb=0, layer_group=1),
-            Node(op=OpType.BW, stage=1, mb=1, layer_group=1),
-        ],
-    ]
-    return Plan(
-        num_stages=2,
-        num_microbatches=2,
-        num_layer_groups=2,
-        produced_by="手造的依赖环",
-        stages=stages,
-    )
 
 
 class AddTimeTest(unittest.TestCase):
@@ -129,7 +95,7 @@ class AddTimeTest(unittest.TestCase):
 
 class AddTimeNegativeTest(unittest.TestCase):
     def test_dependency_cycle_is_reported_with_the_stuck_nodes(self):
-        plan = _cycle_plan()
+        plan = fx.cycle_plan()
         pre_validate(plan)          # 环骗得过 pass 1
         add_peer_stage(plan)        # 也骗得过 pass 2
         config = fx.config_for(plan)
@@ -146,7 +112,7 @@ class AddTimeNegativeTest(unittest.TestCase):
         self.assertIn("NodeKey(op=F, layer_group=0, mb=1)", message)
 
     def test_cycle_is_a_runtime_error(self):
-        plan = _cycle_plan()
+        plan = fx.cycle_plan()
         with self.assertRaises(RuntimeError):
             add_time(plan, fx.config_for(plan))
 

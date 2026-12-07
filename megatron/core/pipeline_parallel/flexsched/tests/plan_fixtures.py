@@ -89,6 +89,44 @@ def ops_of(plan: Plan, stage: int):
     return [(node.op.name, node.mb) for node in plan.stages[stage]]
 
 
+def cycle_plan() -> Plan:
+    """一份有依赖环、但 pass 1 和 pass 2 都查不出来的计划（给 pass 3 当反例）。
+
+    两个 stage、两个微批。stage 0 的次序是 F(mb0) BW(mb0) F(mb1) BW(mb1)，stage 1 的
+    次序是 F(mb1) F(mb0) BW(mb0) BW(mb1)。于是：
+
+    * stage 0 卡在 BW(0, mb0)：它等 stage 1 的 BW(1, mb0)；
+    * stage 1 卡在 F(1, mb1)：它等 stage 0 的 F(0, mb1)，而那个排在 BW(0, mb0) 后面。
+
+    两边互等 —— 环。pass 1 查不出来（每个 (layer_group, mb) 的 F、BW 各恰好一次，而且
+    每个 stage 内 F 都在 BW 之前），pass 2 也查不出来（所有前驱都在）。
+
+    注意 stage 0 的次序是关键：换成常规 1F1B 的 F(mb0) F(mb1) BW(mb0) BW(mb1)，
+    F(0, mb1) 一早就算完了，没有环 —— 那份计划会走到 pass 5 被判通信死锁，不是 pass 3。
+    """
+    stages = [
+        [
+            Node(op=OpType.F, stage=0, mb=0, layer_group=0),
+            Node(op=OpType.BW, stage=0, mb=0, layer_group=0),
+            Node(op=OpType.F, stage=0, mb=1, layer_group=0),
+            Node(op=OpType.BW, stage=0, mb=1, layer_group=0),
+        ],
+        [
+            Node(op=OpType.F, stage=1, mb=1, layer_group=1),
+            Node(op=OpType.F, stage=1, mb=0, layer_group=1),
+            Node(op=OpType.BW, stage=1, mb=0, layer_group=1),
+            Node(op=OpType.BW, stage=1, mb=1, layer_group=1),
+        ],
+    ]
+    return Plan(
+        num_stages=2,
+        num_microbatches=2,
+        num_layer_groups=2,
+        produced_by="手造的依赖环",
+        stages=stages,
+    )
+
+
 def comm_node(
     op: OpType, stage: int, mb: int, layer_group: int, comm_peer_stage: int, comm_pair_id: int
 ) -> Node:
