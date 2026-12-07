@@ -425,6 +425,28 @@ def oracle_check_p6_recv_before_consumer(plan) -> list:
     return bad
 
 
+def oracle_batch_indices(nodes, start: int) -> list:
+    """裁判自己那份**切批**判据：从 `start` 起，连续的一段通信节点就是一批。
+
+    依据只有决策表 4.11 那一句：连续的一段通信节点被攒成一批用 `batch_isend_irecv`
+    提交，批的切分由节点位置决定。所以一批在「下一个节点不再是通信节点」处结束——下一个
+    计算节点要用这一批的结果，那之前必须全部完成。
+
+    `start` 指到计算节点上时返回空列表（那里不起批）。
+
+    这一份是**独立推导**：`oracle_check_p7_no_deadlock` 的模拟用它，
+    `test_oracle_crosscheck_flush.py` 也用它去和 `impl-a` 的 `collect_batch` 对账。
+    两处共用同一个函数，所以「裁判这边只有一份切批判据」这件事本身是成立的——
+    不然对账就变成了我自己的两份在互相印证。
+    """
+    out = []
+    k = start
+    while k < len(nodes) and nodes[k].op.is_communication():
+        out.append(k)
+        k += 1
+    return out
+
+
 def oracle_check_p7_no_deadlock(plan) -> list:
     """性质 7 不死锁：按"攒批 + 一批里每一对都配上才算过去"推进，所有 stage 都要走到底。
 
@@ -448,13 +470,10 @@ def oracle_check_p7_no_deadlock(plan) -> list:
                 changed = True
         batches = []
         for s in range(num):
-            seq = plan.stages[s]
-            k = ptr[s]
-            batch = []
-            while k < len(seq) and seq[k].op.is_communication():
-                batch.append((s, k))
-                k += 1
-            batches.append(batch)
+            # 切批走 `oracle_batch_indices` 这**一个**函数，不在这里另写一份。
+            # `test_oracle_crosscheck_flush.py` 有一条测试用替身证明这里真的调了它——
+            # 不然和 `impl-a` 的 `collect_batch` 对账就变成自说自话。
+            batches.append([(s, k) for k in oracle_batch_indices(plan.stages[s], ptr[s])])
         posted = set()
         for batch in batches:
             posted.update(batch)
