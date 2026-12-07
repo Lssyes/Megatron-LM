@@ -109,7 +109,7 @@ class DeltaSweepTest(unittest.TestCase):
         self.assertIs(run_passes(plan, config), plan)
 
     def test_delta_three_and_up_are_really_in_the_grid(self):
-        # 改造前这些全是 CommDeadlockError，所以它们必须真的在网格里，不能被跳过跳空。
+        # 改造前这些全被判通信死锁，所以它们必须真的在网格里，不能被跳过跳空。
         for delta in (3, 4, 5, 8):
             cases = [
                 (s, m)
