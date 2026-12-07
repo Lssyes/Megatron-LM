@@ -45,17 +45,22 @@ group，拿回来的是**一个** Work。于是"两个 op 一个 handle"，而�
    类型标注 `int | None` 是假的。构造这个类的人负责置空（`executor._build_transport`），
    `post_*` 负责拒绝。
 
-## post 的顺序不是载荷（为什么这里不排序）
+## post 的顺序：稳态不载荷，**热身载荷**（2026-12-07 真机改的）
 
-本包曾经有一个 `CANONICAL_ORDER`（所有 rank 用同一个 op 顺序），**它的理由随攒批一起消失了**：
-那是为了让一批合成的 NCCL group 在两边一致。现在逐个 post，而且
+本包曾经有一个 `CANONICAL_ORDER`（所有 rank 用同一个 op 顺序），它随攒批一起删了。
+**稳态那一半的结论仍然成立**：
 
 * `isend` / `irecv` 不阻塞，post 顺序不会造成互等；
 * 一个 stage 在同一处最多一发一收，而**发给 next 和从 next 收是两个不同的 `(src,dst)` 有序
-  对**，消息配对按有序对各自按序进行，所以**两者的相对 post 顺序影响不到配对**。
+  对**，消息配对按有序对各自按序进行，所以**两者的相对 post 顺序影响不到配对**；
+* 而且 `bootstrap` 之后**所有 communicator 都已经建好了**（热身那四个槽位覆盖的通道，正是
+  稳态要用的那四条），所以稳态的 post 不会再触发懒初始化。
 
-所以这里按动作串的顺序 post，不另排。（上游 `_p2p_ops` 的顺序是**按奇偶相反**的，正好说明
-"所有 rank 同一个顺序"不是它在做的事。）
+**但热身那一半的结论当时是错的。** 原文写着"上游 `_p2p_ops` 的顺序是按奇偶相反的，正好说明
+'所有 rank 同一个顺序'不是它在做的事"——**观察对了一半，结论反了**：上游用相反的 op 顺序
+**正是为了**让两个奇偶的 rank **碰组的顺序一致**（把每一步的组填进去，逐槽完全相同）。
+本包原来的热身没有这么做，于是 PP == 2 时两个 rank 的组顺序相反，真机上 40 秒零进展。
+那张逐槽对照表和现在的顺序在 `p2p_order` 里。
 """
 
 from __future__ import annotations
@@ -63,6 +68,8 @@ from __future__ import annotations
 from typing import Any, Optional, Sequence, Tuple
 
 import torch
+
+from . import p2p_order
 
 
 class P2PTransport:
@@ -128,8 +135,15 @@ class P2PTransport:
         为什么要热身：建 communicator 本身是集合操作，不同 rank 第一次用到的顺序不一样就会
         互等（pytorch issue #129140）。热身让所有 rank 以**同一个顺序**把它们建起来。
 
-        做法：按**先 next 再 prev** 的固定顺序，各和对端换一个**一个元素**的张量。首/末段
-        缺的那一侧自动跳过，没跳过的那几步顺序对所有 rank 一致。
+        做法：按 `p2p_order.bootstrap_steps(pp_rank)` 给的**四个槽位**走，每个槽位和对端换一个
+        **一个元素**的张量；对端不存在的槽位跳过；**四个都 post 完再等 handle**。
+
+        ⚠️ **这里原来写的是"按先 next 再 prev 的固定顺序……没跳过的那几步顺序对所有 rank
+        一致"，那句话是错的，而它就是 2026-12-07 真机死锁的病根。** 它只保证了**步骤**顺序
+        一致，而**一步用哪个组取决于这个 rank 的奇偶**（12.5 第 1 笔账的双组）：PP == 2 时
+        rank 0 先碰 `pp_group`、rank 1 先碰 `WORLD`，**两个 rank 建 communicator 的顺序正好
+        相反**。要守的不变量是**组的顺序**，不是步骤的顺序。现在那个顺序照抄上游 `_p2p_ops`，
+        理由、那张逐槽对照表、以及 S ≥ 3 走哪条路，全在 `p2p_order` 的 docstring 里。
 
         **也是逐个 `isend`/`irecv`**——用 `batch_isend_irecv` 热身恰好会制造 12.1a 说的那种
         "混用"，而热身本来就是为了躲那个坑。
@@ -141,20 +155,49 @@ class P2PTransport:
             return
         # 先立标记：下面要调 post_*，而它们会检查这个标记。
         self._bootstrapped = True
-        for to_next in (True, False):
+        pp_rank = self.pp_group.rank()
+        # 张量要活到 wait 之后，所以攒着——send 的那块被读完之前、recv 的那块被写完之前，
+        # 谁都不能回收它。
+        tensors = []
+        handles = []
+        for slot, (kind, to_next) in enumerate(p2p_order.bootstrap_steps(pp_rank)):
             peer = self.next_rank if to_next else self.prev_rank
             if peer is None:
+                _log(f"{self._who()} slot={slot} {kind} to_next={to_next} 无对端，跳过")
                 continue
-            sent = torch.empty((1,), dtype=self.dtype, device=self.device)
-            send_handle = torch.distributed.isend(
-                tensor=sent, dst=peer, group=self.send_group
+            group = self.send_group if kind == p2p_order.SEND else self.recv_group
+            tensor = torch.empty((1,), dtype=self.dtype, device=self.device)
+            tensors.append(tensor)
+            _log(
+                f"{self._who()} slot={slot} 即将 {kind} to_next={to_next} peer={peer} "
+                f"group={_group_label(group)} role={p2p_order.group_role(kind, pp_rank)}"
             )
-            received = torch.empty((1,), dtype=self.dtype, device=self.device)
-            recv_handle = torch.distributed.irecv(
-                tensor=received, src=peer, group=self.recv_group
-            )
-            send_handle.wait()
-            recv_handle.wait()
+            if kind == p2p_order.SEND:
+                handles.append(
+                    torch.distributed.isend(tensor=tensor, dst=peer, group=group)
+                )
+            else:
+                handles.append(
+                    torch.distributed.irecv(tensor=tensor, src=peer, group=group)
+                )
+        # **先 post 完所有槽位、再等**。原来是每轮 post 完就等，那多两个串行点，而且在 S = 4
+        # 上让 (1,2) 那条通道的两头落在不同轮次（没挂是侥幸，见 `p2p_order` 第 4 节）。
+        _log(f"{self._who()} 四个槽位 post 完了，开始等 {len(handles)} 个 handle")
+        for index, handle in enumerate(handles):
+            _log(f"{self._who()} 即将 wait handle {index}/{len(handles)}")
+            handle.wait()
+        _log(f"{self._who()} 热身完成")
+
+    def _who(self) -> str:
+        """日志前缀：全局 rank 和组内 rank 都要有。
+
+        **两个都要**：`_pick_groups` 按**组内** rank 的奇偶分组，而 `isend` / `irecv` 的
+        `dst` / `src` 是**全局** rank。只打一个的话，对不上日志里的 `dst=` 和奇偶判断。
+        """
+        return (
+            f"global_rank={torch.distributed.get_rank()} "
+            f"pp_rank={self.pp_group.rank()}/{self.pp_group.size()}"
+        )
 
     def _require_bootstrapped(self) -> None:
         if not self._bootstrapped:
@@ -162,6 +205,32 @@ class P2PTransport:
                 "post 之前必须先 bootstrap()：不热身的话不同 rank 第一次建 communicator 的"
                 "顺序可能不同，会死锁（pytorch issue #129140，技术方案 12.5 第二笔账）"
             )
+
+
+def _log(message: str) -> None:
+    """热身的诊断日志，**无条件打，每个 rank 都打**。
+
+    **为什么不设开关**：热身一个进程只跑一次（`executor._build_transport` 缓存实例），所以
+    这里总共只有几行，刷不了屏。而它要照亮的那件事**没有别的照亮办法**：communicator 懒初始化
+    挂住的时候，进程既不报错也不退出，`py-spy` 之外唯一的线索就是"最后一行日志停在哪"。
+    2026-12-07 真机上那次 40 秒零进展，就是因为这里一行日志都没有，只能从代码推断。
+
+    **不用 `print_rank_0`**：这件事的全部内容就是**两个 rank 的顺序不一样**，只打 rank 0 的话
+    恰好把要看的东西丢掉。
+    """
+    print(f"[flexsched/bootstrap] {message}", flush=True)
+
+
+def _group_label(group: Any) -> str:
+    """日志里怎么称呼一个进程组。
+
+    **按身份判，不按名字**：`WORLD` 是不是同一个对象，是这里唯一要分清的事（12.5 第 1 笔账
+    的双组就是 `pp_group` 和 `WORLD`）。`ProcessGroup.name()` 之类在不同 torch 版本上形状不一，
+    而 `is` 不会。
+    """
+    if group is torch.distributed.group.WORLD:
+        return "WORLD"
+    return "pp_group"
 
 
 def _pick_groups(pp_group: Any) -> Tuple[Any, Any]:
@@ -187,9 +256,18 @@ def _pick_groups(pp_group: Any) -> Tuple[Any, Any]:
     other = pp_group
     if pp_group.size() == 2 and torch.distributed.get_backend(pp_group) != 'ucc':
         other = torch.distributed.group.WORLD
-    if pp_group.rank() % 2 == 0:
-        return pp_group, other  # 偶数 rank：发走 pp_group、收走 other
-    return other, pp_group  # 奇数 rank：发走 other、收走 pp_group
+    # 奇偶那条规则**不在这里写第二遍**，问 `p2p_order`（决策表 4.7：一个判据只有一处定义）。
+    # 本函数只决定"哪个角色是哪个对象"，角色怎么分配是那边的事——而那边是纯 Python、本机
+    # 测得到，也正是 2026-12-07 那次死锁的病根所在。
+    objects = {
+        p2p_order.EVEN_SEND_ODD_RECV: pp_group,
+        p2p_order.EVEN_RECV_ODD_SEND: other,
+    }
+    pp_rank = pp_group.rank()
+    return (
+        objects[p2p_order.group_role(p2p_order.SEND, pp_rank)],
+        objects[p2p_order.group_role(p2p_order.RECV, pp_rank)],
+    )
 
 
 def refuse_variable_seq_lengths(config: Any) -> None:

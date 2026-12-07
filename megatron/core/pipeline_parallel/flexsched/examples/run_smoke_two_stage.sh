@@ -34,6 +34,43 @@ MICRO_BATCH=1
 GLOBAL_BATCH=4
 TRAIN_ITERS=5
 
+# dataloader 的工作进程数。**默认 0，而且这既是修复也是实验的拨杆。**
+#
+# 背景（`gpu` 2026-12-07 的真机里程碑）：`train/valid/test-data-iterators-setup` 花了
+# **55.4 秒**，而同一阶段 `model-and-optimizer-setup` 只 0.57 秒；那 55 秒里反复出现成对的
+# `MimoModelConfig` + `flash-attn` 提示。
+#
+# 查出来的（都是读码读到的，不是猜的）：
+#
+# * 那 55 秒**不可能是建数据集**：这个配置一共 5 个 iteration × global batch 4，二十来个样本。
+# * **那两条提示只在模块体被执行时才打**，所以"反复出现"**确实**说明模块被重新执行了，
+#   不是某段代码被反复调用：`MimoModelConfig` 那句在**类体里**
+#   （`megatron/core/models/mimo/config/base_configs.py:37-40`），而 flash-attn 那次探测被
+#   `get_fa_version` 的模块级字典缓存住（`megatron/core/utils.py:452`）。
+# * **工作进程正是在那个计时区间里创建的**：`iter(dataloader)`（`training.py:5989`）。
+#   `num_workers` 默认 **2**、`persistent_workers` 默认 **True**
+#   （`megatron/training/config/dataset_config.py:77,86`），而本脚本原来一个都没设。
+#   train / valid / test 各建一个 loader，所以每个 rank 可能起到 2–6 个工作进程。
+# * 这个检出放在**共享卷**上，而 megatron 是上千个 .py 文件——几个进程同时冷导入它，
+#   55 秒完全说得通。
+#
+# **还没查清的那一半，明说**：megatron 全仓**没有**设过多进程启动方式、也没传
+# `multiprocessing_context`（grep 零命中），所以用的是 torch 的默认值；Linux 上默认是
+# `fork`，而 **fork 出来的工作进程不会重新 import**。可是 `_worker_init_fn` 又在关闭继承来的
+# `/dev/nvidia` 文件描述符（`data_samplers.py`），那只有 fork 才解释得通。
+# **这两条互相矛盾**，而那个矛盾意味着"重复 import"和"dataloader 工作进程"**可能是两件事**，
+# 把它们当成一件去修会修错方向。
+#
+# 所以这里**既放修复也放实验**：
+#
+#   NUM_WORKERS=0  （默认）5 个 iteration 的 mock 数据烟测本来就不需要工作进程；
+#   NUM_WORKERS=2  复现旧行为。
+#
+# **两者各跑一次就能把"修好了"和"原因是这个"分开**（这两个问题不能用一个答案糊过去）。
+# 想直接看是不是 import 的开销，在 LAUNCH 里给 python 加 `-X importtime`，stderr 末尾会按模块
+# 给出累计耗时；想分清"新进程"还是"同进程里重新执行"，在日志里打 PID 看它变不变。
+NUM_WORKERS="${NUM_WORKERS:-0}"
+
 # 小到几秒就能跑完，但层数要能被两段分开。
 MODEL_ARGS=(
   --num-layers 4
@@ -47,6 +84,8 @@ DATA_ARGS=(
   --tokenizer-type NullTokenizer
   --vocab-size 1024
   --mock-data
+  # 见上面 NUM_WORKERS 那一段：默认 0，既是修复也是 A/B 的拨杆。
+  --num-workers "${NUM_WORKERS}"
 )
 
 TRAIN_ARGS=(
