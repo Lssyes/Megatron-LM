@@ -1,0 +1,47 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""post-processing：把只有计算节点的计划补齐成一份可执行、已验证的计划。
+
+调度器只写计算节点（`F` / `BW`）。这里的一串 pass 负责补齐依赖、对端 stage、时间、
+收发节点，并且**证明过不死锁**。每个 pass 都是纯函数：只依赖标准库和本包的
+`graph`，不碰 torch、不碰 megatron、不读全局参数。
+
+五个 pass 的分工见 `docs/接口.md` 第 9 节。**跑的次序是定死的**（决策表 4.12），下表就是
+那个次序；每个 pass 自己的规则、取舍和报错口径写在它那个模块的开头：
+
+====  ===================  ==============================================
+次序  模块                 自己定的规则写在哪
+====  ===================  ==============================================
+1     `pre_validate.py`    七条静态规则（报错信息里的编号就是它们）
+2     `peer_stage.py`      为什么后继是把 `get_prev_key` 求逆得来的
+3     `comm_insert.py`     **插收发节点的"最早安全位置"规则**（4.11）
+4     `timing.py`          节点的时长、批的提交时刻、扫不动怎么分根因
+5     `comm_validate.py`   接收必须早于消费者（4.13）；攒批、配对、判死锁
+====  ===================  ==============================================
+
+**代码和注释里一律按名字引用 pass，不按编号。** 编号只在这张表和接口文档第 9 节出现：
+`add_time` 和 `insert_comm_nodes` 的先后已经换过一次（决策表 4.12），编号写进注释就会
+到处过期。
+
+**原地改、原样返回**：pass 往传进来的那个 `Plan` 的节点里填字段（`Node` 是可变的
+dataclass，`docs/接口.md` 第 3 节），返回的就是同一个对象，返回值只为了能串起来写。
+
+攒批的 flush 判据不在本子包里，在 `flexsched/comm_flush.py`：**检查器和运行时必须调
+同一个那一份**（决策表 4.7）。
+"""
+
+from .comm_insert import insert_comm_nodes
+from .comm_validate import validate_comm
+from .peer_stage import add_peer_stage
+from .pre_validate import pre_validate
+from .run import run_passes
+from .timing import add_time
+
+__all__ = [
+    "add_peer_stage",
+    "add_time",
+    "insert_comm_nodes",
+    "pre_validate",
+    "run_passes",
+    "validate_comm",
+]
