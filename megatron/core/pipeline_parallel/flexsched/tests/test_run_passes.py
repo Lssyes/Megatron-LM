@@ -10,11 +10,7 @@ import unittest
 import plan_fixtures as fx
 from flexsched.graph import OpType
 from flexsched.passes import run_passes
-from flexsched.passes.errors import (
-    CommDeadlockError,
-    DependencyCycleError,
-    PlanValidationError,
-)
+from flexsched.passes.errors import DependencyCycleError, PlanValidationError
 from flexsched.plan_io import plan_from_jsonl, plan_to_jsonl
 
 SHAPES = [(s, m) for s in (1, 2, 4) for m in (1, 2, 8)]
@@ -89,28 +85,31 @@ class RunPassesTest(unittest.TestCase):
             ],
         )
 
-    def test_stalling_on_dependencies_and_on_communication_are_told_apart(self):
-        """"扫不动"的根因分两种，异常类型要分得清。
+    def test_stalling_is_always_a_dependency_cycle_now(self):
+        """非阻塞之后"扫不动"只有一种根因：依赖环（技术方案 12.3、12.3a）。
 
-        `add_time` 排在插收发节点之后，于是一个卡住的计算节点**看起来**是卡在它前面那个
-        `RECV_*` 上。所以类型不能按"队首是计算还是通信"来判，而是按"把通信节点摘掉还走不
-        走得通"：走不通是依赖环（本 pass 的职责），走得通是收发配不上（pass 5 的职责）。
+        卡 002 加过一套"按根因分依赖环 / 通信死锁"的判定，那是阻塞模型下的需要；现在
+        post 不阻塞、通信死锁并进依赖环，所以只剩一种，判定那套也删了。
         """
         cycle = fx.cycle_plan()
         with self.assertRaises(DependencyCycleError) as caught:
             run_passes(cycle, fx.config_for(cycle))
         self.assertIn("依赖有环", str(caught.exception))
 
-        reordered = fx.one_f_one_b_plan(2, 2)
-        reordered.stages[1] = [
-            fx.find(reordered, 1, OpType.F, 1),
-            fx.find(reordered, 1, OpType.F, 0),
-            fx.find(reordered, 1, OpType.BW, 0),
-            fx.find(reordered, 1, OpType.BW, 1),
+    def test_a_reordered_stage_is_no_longer_a_deadlock(self):
+        """阻塞模型下判通信死锁的那份"把两个微批的前向排反"的计划，现在应当通过。
+
+        它当初卡在"stage 0 先发 mb0 的激活并等整批配上、stage 1 先挂 mb1 的接收并等整批
+        配上"。非阻塞之后两边的 post 都不阻塞，各自走到消费点时数据已经在路上。
+        """
+        plan = fx.one_f_one_b_plan(2, 2)
+        plan.stages[1] = [
+            fx.find(plan, 1, OpType.F, 1),
+            fx.find(plan, 1, OpType.F, 0),
+            fx.find(plan, 1, OpType.BW, 0),
+            fx.find(plan, 1, OpType.BW, 1),
         ]
-        with self.assertRaises(CommDeadlockError) as caught:
-            run_passes(reordered, fx.config_for(reordered))
-        self.assertIn("不是依赖环", str(caught.exception))
+        self.assertIs(run_passes(plan, fx.config_for(plan)), plan)
 
     def test_no_switch_to_turn_the_checker_off(self):
         # 决策表 4.7：不许有 validate=False 这类开关。签名只认计划和 config。
@@ -133,24 +132,6 @@ class RunPassesTest(unittest.TestCase):
         cycle = fx.cycle_plan()
         with self.assertRaises(DependencyCycleError):
             run_passes(cycle, fx.config_for(cycle))
-
-    def test_a_reordered_stage_is_caught_as_a_communication_deadlock(self):
-        """stage 1 把两个微批的前向排反：pass 3 走得通，pass 5 判死锁。
-
-        这不是假阳性：stage 0 先发 mb0 的激活并等它配上，stage 1 先挂 mb1 的接收并等
-        它配上，两个批里没有一对对得上。它和 `fx.cycle_plan()` 的区别正好说明两个
-        检查器各管一段 —— 一个管依赖，一个管收发。
-        """
-        plan = fx.one_f_one_b_plan(2, 2)
-        plan.stages[1] = [
-            fx.find(plan, 1, OpType.F, 1),
-            fx.find(plan, 1, OpType.F, 0),
-            fx.find(plan, 1, OpType.BW, 0),
-            fx.find(plan, 1, OpType.BW, 1),
-        ]
-        with self.assertRaises(CommDeadlockError):
-            run_passes(plan, fx.config_for(plan))
-
 
 if __name__ == "__main__":
     unittest.main()
