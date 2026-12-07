@@ -29,6 +29,39 @@
 检查顺序是有讲究的：**先逐节点查规则 1、5、6，再查计数和次序**。因为 `mb` 或
 `layer_group` 越界时，拿它们做计数的键会把错误传染给规则 2、3，报出来的信息就不是
 第一现场了。
+
+在飞激活峰值（技术方案 12.4，第九条性质）
+-----------------------------------------
+
+非阻塞之后**新的约束是显存不是死锁**（决策表 1.4a、技术方案 12.4）：δ 越大，一个 stage
+同时攥着的激活越多，这正是论文 §2.3.1 说 Eager-1F1B 的代价（16 段以上激活显存几乎翻倍）。
+
+**定义**：stage s 的在飞激活数 = 在它自己那张节点表上，**已经做完前向、但还没做反向**的
+微批数。按表顺序走一遍，遇到 `F` 加一、遇到 `BW` 减一，峰值就是过程中的最大值。
+`in_flight_activation_peaks(plan)` 返回逐 stage 的峰值元组。
+
+**为什么是这个定义**：一个微批的激活要从它的 `F` 一直留到它的 `BW` 用掉，中间都占着显存；
+`F` 和 `BW` 之间夹了多少别的微批，就是同时压着多少份激活。这个量**只取决于节点次序**，
+不需要时间、不需要通信节点，所以它在本 pass（只有计算节点的那一关）就能算，而且算得准。
+
+对共用展开器铺出来的计划，峰值**恰好等于启动数向量**那一项（`launch[s]`）：预热铺 `w =
+N-1` 个 `F` 让计数到 `w`，稳态每轮 `F` 再 `BW` 让它在 `w+1` 和 `w` 之间摆，所以峰值是
+`N`。这条性质有测试把守，也是"δ 驱动显存"这句话的精确形式（`N_i = δ·(S-1-i) + 1`）。
+
+**为什么落在这一关（12.4 让 `impl-a` 定，只能一处）**：
+
+1. **它是纯结构量**，只看每个 stage 的 `F` / `BW` 次序 —— 这正是本 pass 手上的东西，
+   不需要 `add_time` 的时间，也不需要通信节点。
+2. **覆盖所有路径**：`run_passes` 必走本 pass；而且调度器刚交出计划时就是这一关，
+   报出来的峰值就是**调度器的本意**，没被后面的 pass 加工过。
+3. **失败得早**：一份爆显存的计划不该先被算时间、插收发再被拦。
+4. 和监工给 header 类型检查那条的裁法同一个道理：单一地点、覆盖所有路径、本 pass 本来
+   就是声明出来的校验器，不产生第二份模型。
+
+**声明了上限就强制，没声明就只报告不拦**（12.4）：上限经 `pre_validate` 的
+`max_in_flight_activations` 参数传入，`None` 就只算不拦。**它不是"关掉检查的开关"** ——
+没声明时本来就没有这条检查可关（12.4 的原话）。计划文件怎么把这个上限送到这里，还要
+`design` / `impl-c` 定一条路（见回执），所以 `run_passes` 暂时不透传它。
 """
 
 from __future__ import annotations
@@ -37,8 +70,12 @@ from ..graph import OpType, Plan
 from .errors import PlanValidationError, locate
 
 
-def pre_validate(plan: Plan) -> Plan:
+def pre_validate(plan: Plan, max_in_flight_activations=None) -> Plan:
     """静态检查一份只有计算节点的计划。不合法就抛 `PlanValidationError`。
+
+    `max_in_flight_activations` 是在飞激活数的上限（技术方案 12.4）：给了就强制，
+    任一 stage 的峰值超过它就报错；`None`（默认）就只算不拦。峰值本身随时可以用
+    `in_flight_activation_peaks(plan)` 取。
 
     不改任何字段；原样返回传进来的那个 `plan`，只为了能和别的 pass 串起来写。
     """
@@ -46,7 +83,52 @@ def pre_validate(plan: Plan) -> Plan:
     _check_nodes(plan)
     _check_counts(plan)
     _check_order(plan)
+    _check_in_flight_activations(plan, max_in_flight_activations)
     return plan
+
+
+def in_flight_activation_peaks(plan: Plan):
+    """逐 stage 的在飞激活峰值（技术方案 12.4），返回一个元组，下标就是 stage。
+
+    定义见本模块开头：按节点表顺序走，`F` 加一、`BW` 减一，取过程中的最大值 ——
+    也就是"已经做完前向、还没做反向"的微批数的峰值。
+
+    纯函数，只看节点次序，不看时间、不看通信节点（有通信节点也不影响结果，它们既不加
+    也不减）。**报告用的就是它**：谁想知道一份计划压多少激活就调它，不必跑整条 pass 链。
+    """
+    peaks = []
+    for nodes in plan.stages:
+        live = 0
+        peak = 0
+        for node in nodes:
+            if node.op is OpType.F:
+                live += 1
+                peak = max(peak, live)
+            elif node.op is OpType.BW:
+                live -= 1
+        peaks.append(peak)
+    return tuple(peaks)
+
+
+def _check_in_flight_activations(plan: Plan, limit) -> None:
+    """声明了上限就强制（技术方案 12.4）。没声明（`None`）只算不拦。"""
+    peaks = in_flight_activation_peaks(plan)
+    if limit is None:
+        return
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise PlanValidationError(
+            f"pre_validate：在飞激活上限必须是 >= 1 的整数，拿到 {limit!r}"
+            f"（{type(limit).__name__}）"
+        )
+    for stage, peak in enumerate(peaks):
+        if peak > limit:
+            raise PlanValidationError(
+                f"pre_validate：stage {stage} 的在飞激活峰值是 {peak}，超过声明的上限 "
+                f"{limit}（技术方案 12.4：非阻塞之后新的约束是显存）。"
+                f"逐 stage 的峰值是 {peaks}。"
+                f"峰值 = 已经做完前向、还没做反向的微批数的最大值；"
+                f"共用展开器铺出来的计划里它等于启动数向量那一项，所以要降就降 δ"
+            )
 
 
 def _check_shape(plan: Plan) -> None:

@@ -11,8 +11,9 @@ from __future__ import annotations
 import unittest
 
 import plan_fixtures as fx
-from flexsched.graph import Node, OpType
-from flexsched.passes import pre_validate
+from flexsched import GraphConfig, build_options, build_plan
+from flexsched.graph import Node, OpType, Plan
+from flexsched.passes import in_flight_activation_peaks, pre_validate
 from flexsched.passes.errors import PlanValidationError
 
 SHAPES = [(s, m) for s in (1, 2, 4) for m in (1, 2, 8)]
@@ -165,6 +166,103 @@ class PreValidateNegativeTest(unittest.TestCase):
         plan.stages[0][0].mb = 9
         with self.assertRaises(ValueError):
             pre_validate(plan)
+
+
+class InFlightActivationTest(unittest.TestCase):
+    """在飞激活峰值（技术方案 12.4，第九条性质）。
+
+    定义：在一个 stage 自己那张节点表上，**已经做完前向、但还没做反向**的微批数的峰值。
+    走一遍表，`F` 加一、`BW` 减一，取最大值。只看次序，不看时间、不看通信节点。
+    """
+
+    def test_a_hand_written_plan_counted_by_hand(self):
+        # stage 0 = F0 F1 BW0 BW1：计数走 1,2,1,0 → 峰值 2。
+        # stage 1 = F0 BW0 F1 BW1：计数走 1,0,1,0 → 峰值 1。
+        plan = fx.one_f_one_b_plan(2, 2)
+        self.assertEqual(fx.ops_of(plan, 0),
+                         [("F", 0), ("F", 1), ("BW", 0), ("BW", 1)])
+        self.assertEqual(fx.ops_of(plan, 1),
+                         [("F", 0), ("BW", 0), ("F", 1), ("BW", 1)])
+        self.assertEqual(in_flight_activation_peaks(plan), (2, 1))
+
+    def test_one_stage_holds_one_at_a_time(self):
+        plan = fx.one_f_one_b_plan(1, 8)
+        self.assertEqual(in_flight_activation_peaks(plan), (1,))
+
+    def test_1f1b_peak_is_the_launch_count_on_every_stage(self):
+        # 共用展开器铺出来的计划：峰值恰好等于启动数向量那一项。
+        for num_stages in (1, 2, 4):
+            for num_microbatches in (1, 2, 8):
+                with self.subTest(S=num_stages, m=num_microbatches):
+                    plan = fx.one_f_one_b_plan(num_stages, num_microbatches)
+                    expected = tuple(
+                        min(num_stages - stage, num_microbatches)
+                        for stage in range(num_stages)
+                    )
+                    self.assertEqual(in_flight_activation_peaks(plan), expected)
+
+    def test_bigger_delta_holds_more_activations(self):
+        # δ 越大在飞越多 —— 这就是论文说 Eager-1F1B 的代价。
+        config = GraphConfig(
+            num_stages=4, num_microbatches=32, cost_f=(1.0,) * 4, cost_b=(2.0,) * 4,
+            cost_comm=(0.5,) * 3, num_layer_groups=4,
+        )
+        peaks = {}
+        for delta in (1, 2, 3, 5):
+            launch = tuple(delta * (3 - index) + 1 for index in range(4))
+            plan = build_plan(
+                "manual_launch", config,
+                build_options("manual_launch", {"launch": launch}),
+            )
+            peaks[delta] = in_flight_activation_peaks(plan)
+            self.assertEqual(peaks[delta], launch)
+        self.assertEqual(peaks[1][0], 4)
+        self.assertEqual(peaks[2][0], 7)
+        self.assertEqual(peaks[3][0], 10)
+        self.assertEqual(peaks[5][0], 16)
+        for delta in (2, 3, 5):
+            self.assertGreater(peaks[delta][0], peaks[delta - 1][0] if delta - 1 in peaks else 0)
+
+    def test_communication_nodes_do_not_change_the_count(self):
+        from flexsched.passes import add_peer_stage, insert_comm_nodes
+
+        plan = fx.one_f_one_b_plan(4, 8)
+        before = in_flight_activation_peaks(plan)
+        pre_validate(plan)
+        add_peer_stage(plan)
+        insert_comm_nodes(plan)
+        self.assertEqual(in_flight_activation_peaks(plan), before)
+
+    def test_no_limit_means_report_only(self):
+        # 没声明上限就只算不拦（12.4），哪怕峰值很大。
+        plan = fx.one_f_one_b_plan(4, 8)
+        self.assertEqual(in_flight_activation_peaks(plan), (4, 3, 2, 1))
+        self.assertIs(pre_validate(plan), plan)
+        self.assertIs(pre_validate(plan, None), plan)
+
+    def test_a_declared_limit_is_enforced(self):
+        plan = fx.one_f_one_b_plan(4, 8)
+        self.assertIs(pre_validate(plan, 4), plan)  # 刚好等于上限：过
+        with self.assertRaises(PlanValidationError) as caught:
+            pre_validate(plan, 3)
+        message = str(caught.exception)
+        self.assertIn("stage 0 的在飞激活峰值是 4", message)
+        self.assertIn("上限 3", message)
+        self.assertIn("(4, 3, 2, 1)", message)
+        self.assertIn("降 δ", message)
+
+    def test_the_limit_must_be_a_positive_integer(self):
+        plan = fx.one_f_one_b_plan(2, 2)
+        for bad in (0, -1, 2.5, "4", True):
+            with self.subTest(limit=bad):
+                with self.assertRaises(PlanValidationError) as caught:
+                    pre_validate(plan, bad)
+                self.assertIn("在飞激活上限", str(caught.exception))
+
+    def test_an_empty_stage_has_a_peak_of_zero(self):
+        plan = Plan(num_stages=1, num_microbatches=1, num_layer_groups=1,
+                    produced_by="手写：空 stage", stages=[[]])
+        self.assertEqual(in_flight_activation_peaks(plan), (0,))
 
 
 if __name__ == "__main__":

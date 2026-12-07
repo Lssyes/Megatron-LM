@@ -1,9 +1,22 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""`add_time`：离散事件模拟，以及它顺手做的依赖环检测。
+"""`add_time`：非阻塞时间模型，以及它顺手做的依赖环检测。
 
 它跑在 `insert_comm_nodes` **之后**（决策表 4.12），所以这里的正例都是"先插收发节点、
-再算时间"。通信节点有自己的时长，链路代价不再是边上的权重。
+再算时间"。
+
+模型照技术方案 12.3c 的**性质 8 六条**（非阻塞，决策表 1.4a）：
+
+1. 每个节点都要有时间；
+2. 计算节点时长 = `cost_f` / `cost_b`；
+3. **通信节点时长 = 0**（post 不占时间）；
+4. 通信节点不早于本 stage 前面最近的计算节点跑完；
+5. **消费者的开始时间 >= 配对 `SEND_*` 的 `start` + `cost_comm`**（链路代价在**边**上，
+   不在节点上；`RECV_*` 的 `end` 只是"post 完"）；
+6. 跨 stage：`start >= 前驱.end + cost_comm` —— 两种模型下都成立，当锚点用。
+
+第 5 条取的是 `SEND.start + c` 而不是 `max(SEND.start, RECV.start) + c`：后者对 eager
+协议过强。这是**下界**，算得比它早才算错。
 """
 
 from __future__ import annotations
@@ -31,8 +44,10 @@ def prepared(num_stages, num_microbatches):
 def _groups(nodes):
     """把一个 stage 的节点表切成"组"：一个计算节点自己是一组，一批通信节点是一组。
 
-    批的切分用的就是生产代码那一份判据（`comm_flush.collect_batch`）—— 时间就是按批
-    算出来的，所以检查时间的不变量也得按同一批来分组。
+    非阻塞模型下 post 不花时间，所以一段连续的通信节点全部在同一时刻 post，批的切分
+    已经不影响算出来的时间了（12.3b：切批规则本身没变，变的是它不再用于死锁推理）。
+    这里仍按 `comm_flush.collect_batch` 分组，是为了让"同一批内并发"这条不变量按它本来
+    的单位去检查。
     """
     groups = []
     index = 0
@@ -53,34 +68,34 @@ class AddTimeTest(unittest.TestCase):
         add_time(plan, config)
         # stage 0 = [F, SEND_ACT, RECV_GRAD, BW]，stage 1 = [RECV_ACT, F, BW, SEND_GRAD]。
         #
-        # F(0) 0→1 → stage 0 的那一批 {SEND_ACT, RECV_GRAD} 提交时刻是 1.0；
-        # stage 1 的 {RECV_ACT} 排在队首，提交时刻 0.0 → 这一对取两者的较大者 1.0，
-        # 耗时 0.5 → 1.0→1.5（两边同一个数）。
-        # 于是 F(1) 1.5→2.5、BW(1) 2.5→4.5 → {SEND_GRAD} 提交时刻 4.5；
-        # 它和 stage 0 的 RECV_GRAD 配对，取 max(4.5, 1.0)=4.5 → 4.5→5.0。
-        # stage 0 那一批全部结束要到 max(1.5, 5.0)=5.0，所以 BW(0) 5.0→7.0。
+        # F(0) 0→1，于是 stage 0 的 SEND_ACT 和 RECV_GRAD 都在 1.0 post，**时长 0**。
+        # stage 1 的 RECV_ACT 在 0.0 post（它不等任何人），时长 0。
+        # F(1) 等的是"配对的 SEND_ACT 的 start + 0.5" = 1.0 + 0.5 = 1.5 → 1.5→2.5。
+        # BW(1) 2.5→4.5，SEND_GRAD 在 4.5 post。
+        # BW(0) 等的是 4.5 + 0.5 = 5.0 → 5.0→7.0。
         self.assertEqual(
             [(n.op.name, n.start_time, n.end_time) for n in plan.stages[0]],
             [
                 ("F", 0.0, 1.0),
-                ("SEND_ACT", 1.0, 1.5),
-                ("RECV_GRAD", 4.5, 5.0),
+                ("SEND_ACT", 1.0, 1.0),
+                ("RECV_GRAD", 1.0, 1.0),
                 ("BW", 5.0, 7.0),
             ],
         )
         self.assertEqual(
             [(n.op.name, n.start_time, n.end_time) for n in plan.stages[1]],
             [
-                ("RECV_ACT", 1.0, 1.5),
+                ("RECV_ACT", 0.0, 0.0),
                 ("F", 1.5, 2.5),
                 ("BW", 2.5, 4.5),
-                ("SEND_GRAD", 4.5, 5.0),
+                ("SEND_GRAD", 4.5, 4.5),
             ],
         )
 
-    def test_the_compute_nodes_keep_the_times_the_edge_weight_model_gave(self):
-        # 换模型不是换结果：这一副规模上，计算节点的时间和"链路代价加在边上"那版一样，
-        # 区别只在于通信节点现在也有时间了。
+    def test_the_compute_nodes_keep_the_times_the_two_older_models_gave(self):
+        # 换模型不是换结果：这一副规模（δ=1）上，计算节点的时间和前两版模型
+        # （"链路代价加在边上"、"一批是会合点"）算出来的一样。变的是通信节点的时间，
+        # 以及 δ≥3 从死锁变成能跑。
         plan = prepared(2, 1)
         add_time(plan, fx.config_for(plan, cost_f=1.0, cost_b=2.0, cost_comm=0.5))
         self.assertEqual(
@@ -92,21 +107,25 @@ class AddTimeTest(unittest.TestCase):
             [(1.5, 2.5), (2.5, 4.5)],
         )
 
-    def test_a_pair_gets_the_same_start_and_end_on_both_sides(self):
+    def test_communication_nodes_take_no_time_at_all(self):
+        """性质 8 第 3 条：通信节点时长 0。两端的 post 时刻各是各的，不要求相同。"""
         plan = prepared(4, 4)
         add_time(plan, fx.config_for(plan))
-        times = {}
+        comm = [n for nodes in plan.stages for n in nodes if n.op.is_communication()]
+        self.assertTrue(comm)
+        for node in comm:
+            with self.subTest(op=node.op.name, mb=node.mb, stage=node.stage):
+                self.assertEqual(node.start_time, node.end_time)
+        # 真的存在两端 post 时刻不同的传输，否则这条等于没测到那一半。
+        pairs = {}
         for nodes in plan.stages:
             for node in nodes:
                 if node.op.is_communication():
-                    times.setdefault(node.comm_pair_id, []).append(
-                        (node.start_time, node.end_time)
-                    )
-        self.assertTrue(times)
-        for pair_id, both in times.items():
-            with self.subTest(comm_pair_id=pair_id):
-                self.assertEqual(len(both), 2)
-                self.assertEqual(both[0], both[1])
+                    pairs.setdefault(node.comm_pair_id, []).append(node)
+        differing = sum(
+            1 for members in pairs.values() if members[0].start_time != members[1].start_time
+        )
+        self.assertGreater(differing, 0)
 
     def test_per_stage_costs_are_used(self):
         plan = prepared(2, 1)
@@ -123,7 +142,8 @@ class AddTimeTest(unittest.TestCase):
         self.assertEqual(fx.find(plan, 1, OpType.BW, 0).end_time, 31.0)
         self.assertEqual(fx.find(plan, 0, OpType.BW, 0).end_time, 33.0)
 
-    def test_communication_nodes_take_the_link_cost(self):
+    def test_the_link_cost_rides_the_send_to_consumer_edge(self):
+        """性质 8 第 5 条：链路代价在 `SEND → 消费者` 这条**边**上，不在节点上。"""
         plan = prepared(4, 4)
         config = GraphConfig(
             num_stages=4,
@@ -134,57 +154,98 @@ class AddTimeTest(unittest.TestCase):
             num_layer_groups=4,
         )
         add_time(plan, config)
+        checked = 0
         for stage, nodes in enumerate(plan.stages):
-            for node in nodes:
-                if not node.op.is_communication():
+            for position, node in enumerate(nodes):
+                if not node.op.is_recv():
                     continue
-                link = min(stage, node.comm_peer_stage)
+                send = self._peer_of(plan, node)
+                consumer = nodes[position + 1]
+                link = config.cost_comm[min(stage, node.comm_peer_stage)]
                 with self.subTest(stage=stage, op=node.op.name, mb=node.mb):
-                    self.assertAlmostEqual(
-                        node.end_time - node.start_time, config.cost_comm[link]
+                    self.assertGreaterEqual(
+                        consumer.start_time, send.start_time + link - 1e-9
                     )
+                    checked += 1
+        self.assertGreater(checked, 0)
 
-    def test_all_shapes_are_fully_scheduled_and_consistent(self):
+    @staticmethod
+    def _peer_of(plan, node):
+        for nodes in plan.stages:
+            for candidate in nodes:
+                if (
+                    candidate is not node
+                    and candidate.op.is_communication()
+                    and candidate.comm_pair_id == node.comm_pair_id
+                ):
+                    return candidate
+        raise AssertionError(f"找不到 comm_pair_id={node.comm_pair_id} 的对端")
+
+    def test_all_shapes_satisfy_property_eight(self):
+        """九种形状逐条核性质 8 的六条（技术方案 12.3c）。"""
         for num_stages, num_microbatches in SHAPES:
             with self.subTest(num_stages=num_stages, num_microbatches=num_microbatches):
                 plan = prepared(num_stages, num_microbatches)
                 config = fx.config_for(plan)
                 self.assertIs(add_time(plan, config), plan)
                 for stage, nodes in enumerate(plan.stages):
-                    # 按"组"走：一个计算节点自己是一组，一批通信节点是一组。组和组之间
-                    # 是顺序的；**同一批里的节点是并发的**（一次 batch_isend_irecv 一起
-                    # 提交），所以批内不能要求按列表先后排时间。
-                    previous_end = 0.0
-                    for group in _groups(nodes):
-                        starts = [nodes[i].start_time for i in group]
-                        ends = [nodes[i].end_time for i in group]
-                        self.assertGreaterEqual(min(starts), previous_end)
-                        previous_end = max(ends)
-                for stage, nodes in enumerate(plan.stages):
+                    compute_end = 0.0
                     for node in nodes:
+                        # 第 1 条：每个节点都要有时间。
                         self.assertIsNotNone(node.start_time)
                         self.assertIsNotNone(node.end_time)
                         if node.op.is_computation():
+                            # 第 2 条：计算节点的时长。
                             cost = (
                                 config.cost_f[stage]
                                 if node.op is OpType.F
                                 else config.cost_b[stage]
                             )
+                            self.assertAlmostEqual(node.end_time - node.start_time, cost)
+                            # 本 stage 的计算节点首尾相接、不重叠。
+                            self.assertGreaterEqual(node.start_time, compute_end)
+                            compute_end = node.end_time
                         else:
-                            cost = config.cost_comm[min(stage, node.comm_peer_stage)]
-                        self.assertAlmostEqual(node.end_time - node.start_time, cost)
+                            # 第 3 条：通信节点时长 0。
+                            self.assertEqual(node.start_time, node.end_time)
+                            # 第 4 条：不早于本 stage 前面最近的计算节点跑完。
+                            self.assertEqual(node.start_time, compute_end)
+                    # 同一段连续的通信节点，post 时刻全都一样（批内并发，决策表 4.11）。
+                    for group in _groups(nodes):
+                        self.assertEqual(len({nodes[i].start_time for i in group}), 1)
+
+                sends = {}
+                for nodes in plan.stages:
+                    for node in nodes:
+                        if node.op.is_send():
+                            sends[node.comm_pair_id] = node
+                for stage, nodes in enumerate(plan.stages):
+                    recv_before = {}
+                    for position, node in enumerate(nodes):
+                        if node.op.is_recv():
+                            consumer = OpType.F if node.op is OpType.RECV_ACT else OpType.BW
+                            recv_before[(consumer, node.layer_group, node.mb)] = node
+                            continue
                         if not node.op.is_computation():
                             continue
-                        # 前驱已结束；跨 stage 的那段时间由中间的 RECV_* 节点占着，所以
-                        # 这里仍然该比"前驱结束 + 链路耗时"晚。
+                        # 第 5 条：消费者 >= 配对 SEND 的 start + cost_comm（下界）。
+                        recv = recv_before.get((node.op, node.layer_group, node.mb))
+                        if recv is not None:
+                            send = sends[recv.comm_pair_id]
+                            link = config.cost_comm[min(stage, recv.comm_peer_stage)]
+                            self.assertGreaterEqual(
+                                node.start_time, send.start_time + link - 1e-9
+                            )
+                        # 第 6 条（与模型无关的锚点）：跨 stage 时
+                        # start >= 前驱.end + cost_comm。
                         prev_key = node.get_prev_key(plan.num_layer_groups)
                         if prev_key is None:
                             continue
                         prev = self._find_key(plan, prev_key)
-                        wait = prev.end_time
-                        if prev.stage != node.stage:
-                            wait += config.cost_comm[min(prev.stage, node.stage)]
-                        self.assertGreaterEqual(node.start_time, wait)
+                        bound = prev.end_time
+                        if prev.stage != stage:
+                            bound += config.cost_comm[min(prev.stage, stage)]
+                        self.assertGreaterEqual(node.start_time, bound - 1e-9)
 
     @staticmethod
     def _find_key(plan, key):
@@ -210,6 +271,66 @@ class AddTimeTest(unittest.TestCase):
             [(n.start_time, n.end_time) for n in plan.stages[1]],
             [(1.0, 2.0), (2.0, 4.0)],
         )
+
+
+class NonBlockingPostTest(unittest.TestCase):
+    """12.3a：依赖边挂在**消费者**上，不是挂在 `RECV_*` 节点上。
+
+    把边挂错（`SEND_*` → `RECV_*` 节点本身）的后果是**在能跑的计划上报假阳性**，这是
+    最费排查时间的一类错。所以这里从两头钉：接收 post 得再早也不会被挡住；对端迟迟不发
+    时卡住的是**消费者**，报错也要指着消费者说。
+    """
+
+    def test_a_recv_posted_long_before_its_send_is_not_a_cycle(self):
+        # stage 1 在最开头就挂上两个接收，而对应的发送在 stage 0 很后面才 post。
+        # 旧的会合点语义下这正是死锁构造；非阻塞下它必须排得出来。
+        plan = fx.one_f_one_b_plan(2, 8)
+        pre_validate(plan)
+        add_peer_stage(plan)
+        insert_comm_nodes(plan)
+        recvs = [n for n in plan.stages[1] if n.op is OpType.RECV_ACT]
+        for recv in recvs:
+            plan.stages[1].remove(recv)
+        for offset, recv in enumerate(recvs):
+            plan.stages[1].insert(offset, recv)
+        config = fx.config_for(plan)
+        self.assertIs(add_time(plan, config), plan)
+        # 所有接收都在 0 时刻 post（它们在队首、连成一段），而且时长都是 0 ——
+        # 它们不等任何人，等的是后面那些消费者。
+        self.assertEqual({r.start_time for r in recvs}, {0.0})
+        self.assertEqual({r.end_time for r in recvs}, {0.0})
+        # 消费者仍然被各自的 SEND 挡着，所以它们的开始时刻是分散的。
+        consumers = [n for n in plan.stages[1] if n.op is OpType.F]
+        self.assertEqual(len({n.start_time for n in consumers}), len(consumers))
+
+    def test_a_posted_recv_never_stalls_the_cursor(self):
+        # 对端那一段永远发不出来时，卡住的必须是消费者，而且报错要点到接收和对端 stage。
+        plan = fx.one_f_one_b_plan(2, 2)
+        pre_validate(plan)
+        add_peer_stage(plan)
+        insert_comm_nodes(plan)
+        # 把 stage 0 的第一个 F 删掉：它的 SEND_ACT 还在，但它自己再也排不上，于是
+        # stage 1 的 F 等不到前驱、stage 0 的 BW 等不到梯度到达 —— 两个 stage 都卡在
+        # **计算节点**上，没有一个卡在通信节点上。
+        plan.stages[0].remove(fx.find(plan, 0, OpType.F, 0))
+        with self.assertRaises(DependencyCycleError) as caught:
+            add_time(plan, fx.config_for(plan))
+        message = str(caught.exception)
+        self.assertIn("非阻塞模型下通信不会卡住游标", message)
+        # 两个卡住的队首都是计算节点，而且各自说清在等什么：
+        # 一个在等某个接收到达（消费点），一个在等前驱。
+        self.assertIn("在等它要消费的那个 RECV_GRAD", message)
+        self.assertIn("还没 post 配对的发送", message)
+        # stage 1 那个 F 的前驱被删了，报错要把"前驱不在计划里"也说出来。
+        self.assertIn("NodeKey(op=F, layer_group=0, mb=0)", message)
+        for stuck in ("op=BW, mb=0, layer_group=0", "op=F, mb=0, layer_group=1"):
+            self.assertIn(stuck, message)
+        # 报错里不该出现"卡在某个 SEND_*/RECV_* 节点上"这种说法。
+        for line in message.splitlines():
+            if "卡住的位置" in line or "全部排完" in line:
+                continue
+            if line.strip().startswith("stage "):
+                self.assertIn("op=F" if "op=F" in line else "op=BW", line)
 
 
 class AddTimeNegativeTest(unittest.TestCase):
@@ -270,11 +391,29 @@ class AddTimeNegativeTest(unittest.TestCase):
             add_time(plan, fx.config_for(plan))
         self.assertIn("指着自己", str(caught.exception))
 
-    def test_a_send_whose_recv_was_deleted(self):
-        # 对端不在计划里：add_time 现在排在 pass 5 前面，所以它先撞上，要说得清楚。
+    def test_a_deleted_recv_is_validate_comms_business_not_this_pass(self):
+        """接收被删掉：`add_time` **不**报，`validate_comm` 报。
+
+        非阻塞模型下，等待挂在"消费者等配对的 SEND"这条边上。接收被删掉，消费者就不再
+        等任何人 —— 算出来的时间只是偏乐观，不是算不出来。这个结构缺口是
+        `validate_comm` 的配对检查的活（12.3b 第 1、3 条），本 pass 不替它报，免得同一件
+        事有两处说法。
+        """
         plan = prepared(2, 1)
         victim = next(n for n in plan.stages[1] if n.op is OpType.RECV_ACT)
         plan.stages[1].remove(victim)
+        self.assertIs(add_time(plan, fx.config_for(plan)), plan)
+        from flexsched.passes import validate_comm
+
+        with self.assertRaises(PlanValidationError) as caught:
+            validate_comm(plan)
+        self.assertIn(f"comm_pair_id={victim.comm_pair_id}", str(caught.exception))
+
+    def test_a_recv_whose_send_was_deleted_is_refused_here(self):
+        """但"接收还在、配对的发送没了"这一条本 pass 必须报：它算不出那条下界。"""
+        plan = prepared(2, 1)
+        victim = next(n for n in plan.stages[0] if n.op is OpType.SEND_ACT)
+        plan.stages[0].remove(victim)
         with self.assertRaises(PlanValidationError) as caught:
             add_time(plan, fx.config_for(plan))
         message = str(caught.exception)

@@ -7,7 +7,7 @@
 
 * `PlanValidationError`（`ValueError` 的子类）：静态检查发现计划本身写错了。
   `pre_validate`、`add_peer_stage`、`insert_comm_nodes` 用它。
-* `DependencyCycleError` / `CommDeadlockError`（`RuntimeError` 的子类）：模拟推进
+* `DependencyCycleError`（`RuntimeError` 的子类）：模拟推进
   时走不动了。`add_time` 和 `validate_comm` 用它们。
 
 为什么静态错用 `ValueError`、模拟走不动用 `RuntimeError`：本包已落地的
@@ -44,7 +44,16 @@ class DependencyCycleError(RuntimeError):
 
 
 class CommDeadlockError(RuntimeError):
-    """`validate_comm` 的收发模拟一轮下来没有任何一对能配上：通信死锁。"""
+    """通信死锁。**非阻塞模型下本包不再抛它**（技术方案 12.3、12.3a）。
+
+    非阻塞之后 post 永不阻塞，循环等待只可能出现在消费点，而消费点之间的先后就是依赖
+    图 —— 于是通信死锁**并进依赖环**，由 `add_time` 抛 `DependencyCycleError`。原来
+    `validate_comm` 那段会合点模拟和 `add_time` 里按根因分类那一段都删掉了。
+
+    **留着这个类型只是为了不悄悄拆掉别的角色可能 import 的公开符号**；要不要删，监工裁
+    （已在卡 004 的回执里报）。它当初没有写错：阻塞语义下它是真实存在的一类失败，而且
+    正是它把"δ≥3 死锁"照出来，那个发现才换来决策表 1.4a。
+    """
 
 
 def locate(stage: int, index: int, node: Node) -> str:
