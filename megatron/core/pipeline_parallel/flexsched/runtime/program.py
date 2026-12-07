@@ -119,6 +119,10 @@ class StageProgram:
     sends_activations: bool
     receives_gradients: bool
     sends_gradients: bool
+    #: 本 stage 的前向按**执行次序**排出来的微批号。`forward_order[i]` 是第 i 个前向做的那个
+    #: 微批，所以 `forward_order.index(mb)` 就是上游那个"第几个前向"的计数器。
+    #: 前向按微批号递增写的计划（展开器产出的都是）里它等于 `(0, 1, 2, ...)`。
+    forward_order: tuple[int, ...] = ()
 
     def checkpoint_activations_microbatch(
         self, mb: int, num_microbatches_with_partial_activation_checkpoints: Optional[int]
@@ -127,17 +131,37 @@ class StageProgram:
 
         照上游的算法（`schedules.py:2411-2417`、`2466-2472`）：没开那个配置就返回 ``None``
         （上游用 ``None`` 表示"这一项不管"），开了就按
-        ``mb % max_outstanding_backprops >= 那个数`` 判。
+        ``第几个前向 % max_outstanding_backprops >= 那个数`` 判。
 
-        上游用的计数器是"第几个前向"，我们用微批号——本项目的展开器保证每个 stage 的前向
-        是按微批号递增发的（见 `docs/接口.md` 第 14 节），两者相等。
+        ⚠️ **"第几个前向"用的是 `forward_order` 里的下标，不是微批号。**
+        这里原来直接拿微批号当"第几个前向"，依据是"展开器保证每个 stage 的前向按微批号递增
+        发"——**而手写计划这条路绕开展开器**，`F1, F0, …` 这样的计划整条 pass 链都放行
+        （2026-12-07 实测）。于是那个依据在手写这条路上不成立，窗口会按错的序号算，
+        **而且不报错**。
+
+        现在不再需要那个依据：序号从**节点在本 stage 列表里的位置**数出来，所以乱序的手写
+        计划**算得对**，而不是"被拒"或者"被断言拦住"。前向按序写的计划下
+        ``forward_order.index(mb) == mb``，所以行为和原来逐位相同（有测试钉住）。
         """
         if num_microbatches_with_partial_activation_checkpoints is None:
             return None
         return (
-            mb % self.max_outstanding_backprops
+            self.forward_index(mb) % self.max_outstanding_backprops
             >= num_microbatches_with_partial_activation_checkpoints
         )
+
+    def forward_index(self, mb: int) -> int:
+        """这个微批的前向是本 stage 的**第几个**前向（0 起）。
+
+        上游那个计数器是"第几个前向"，而本包的节点表里那件事就是 `forward_order` 的下标。
+        """
+        try:
+            return self.forward_order.index(mb)
+        except ValueError:
+            raise ValueError(
+                f"stage {self.stage} 上没有微批 {mb} 的前向：本 stage 的前向次序是 "
+                f"{list(self.forward_order)}"
+            ) from None
 
 
 def build_stage_program(plan: Plan, stage: int) -> StageProgram:
@@ -167,6 +191,9 @@ def build_stage_program(plan: Plan, stage: int) -> StageProgram:
     peak_in_flight = 0
     first_forward_mb: Optional[int] = None
     last_backward_mb: Optional[int] = None
+    # 前向的**执行次序**，用来回答"这是第几个前向"。从位置数，所以不依赖"前向按微批号递增"
+    # 那个假设（见 `StageProgram.checkpoint_activations_microbatch`）。
+    forward_order: list[int] = []
 
     # DEALLOCATE 要插在**该微批 BACKWARD 的紧前面**，不是发送的紧后面（12.2，review 实测）。
     # 发送的紧后面 wait 会把重叠窗口压成 0——那就成了"带额外步骤的阻塞发送"，在慢链路上
@@ -184,6 +211,7 @@ def build_stage_program(plan: Plan, stage: int) -> StageProgram:
         if node.op is OpType.F:
             if first_forward_mb is None:
                 first_forward_mb = node.mb
+            forward_order.append(node.mb)
             actions.append(
                 Action(
                     kind=ActionKind.FORWARD,
@@ -251,6 +279,7 @@ def build_stage_program(plan: Plan, stage: int) -> StageProgram:
         sends_activations=_uniform_presence(nodes, OpType.SEND_ACT, plan, stage),
         receives_gradients=_uniform_presence(nodes, OpType.RECV_GRAD, plan, stage),
         sends_gradients=_uniform_presence(nodes, OpType.SEND_GRAD, plan, stage),
+        forward_order=tuple(forward_order),
     )
 
 
