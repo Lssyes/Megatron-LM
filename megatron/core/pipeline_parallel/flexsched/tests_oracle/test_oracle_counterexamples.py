@@ -5,17 +5,17 @@
 每个反例的构造、它坏在哪、放它过去会出什么事，都写在 `oracle_fixtures.MUTANTS` 里。
 这个文件只负责「喂给哪个 pass」和「怎么断言」。
 
-喂给哪个 pass，按 `docs/接口.md` 第 9 节那张表上写的分工：
+喂给哪个 pass，按 `docs/接口.md` 第 9 节的分工加**决策表 4.12 的新顺序**
+（`pre_validate` → `add_peer_stage` → `insert_comm_nodes` → `add_time` → `validate_comm`）：
 
 | 反例破坏的性质 | 喂给 |
 |---|---|
-| 1、2、3（位置、完备、局部次序） | pass 1 `pre_validate` 一个 |
-| 4 之「前驱不存在」 | pass 2 `add_peer_stage` 一个（见下） |
-| 4 之「成环」 | pass 1 → 2 → 3，按生产里的顺序 |
-| 5、7（配对、死锁） | pass 5 `validate_comm` 一个 |
-| 6（接收早于消费） | pass 5，不行再试 pass 3 |
+| 1、2、3（位置、完备、局部次序） | `pre_validate` 一个 |
+| 4 之「前驱不存在」 | `add_peer_stage` 一个（见下） |
+| 4 之「成环」 | `pre_validate` → `add_peer_stage` → `insert_comm_nodes` → `add_time`，按生产里的顺序 |
+| 5、6、7（配对、接收早于消费、死锁） | `validate_comm` 一个 |
 
-有两处要解释：
+有三处要解释：
 
 * **「前驱不存在」为什么绕过 pass 1。** 只要 pass 1 的那条性质成立（每个 `(layer_group,
   mb)` 的 F 和 BW 各恰好一次），`get_prev_key` 返回的 key 就**一定**在计划里——它只会
@@ -27,6 +27,12 @@
   其中性质 7 的两个反例，pass 4 自己大概不会产出（它会把 SEND 紧贴在产出它的计算节点
   后面），但 pass 5 必须真的拦得住：手写的计划文件、将来别的 pass 4 写法，都可能产出
   这种形状，而「一个默认关掉或者拦不住的检查器等于没有」。
+* **性质 6 只认 `validate_comm`，没有备选链。** 口径是**决策表 4.13**：pass 5 要查
+  「每个 `RECV_*` 排在消费它的计算节点之前」，找不到消费者也报错。
+  这里原来挂着一条「不行再试 `add_time`」的备选链，已经去掉：`add_time` 对一份带收发
+  节点的计划另有它**正当的**说法，于是红的理由会变成一条和性质 6 毫无关系的消息，
+  不读报错正文的人会误判成「`add_time` 坏了」。**一个红得不是因为它要查的那件事的测试，
+  比没有这条测试更糟。**
 """
 
 from __future__ import annotations
@@ -42,9 +48,10 @@ import oracle_passes as P
 CHECKER_CHAINS = {
     "pre_validate": (("pre_validate",),),
     "add_peer_stage": (("add_peer_stage",),),
-    "add_time": (("pre_validate", "add_peer_stage", "add_time"),),
+    # 成环那两条要走到 `add_time`，而按决策表 4.12 它排在 `insert_comm_nodes` 之后，
+    # 所以这里跑的是生产里的那一整截前缀，不是只跑 1→2→3。
+    "add_time": (("pre_validate", "add_peer_stage", "insert_comm_nodes", "add_time"),),
     "validate_comm": (("validate_comm",),),
-    "add_time_or_validate_comm": (("validate_comm",), ("add_time",)),
 }
 
 

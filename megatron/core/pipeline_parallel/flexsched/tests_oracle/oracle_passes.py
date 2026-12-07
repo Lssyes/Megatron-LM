@@ -5,7 +5,7 @@
 裁判套不读 `impl-a` 的实现，所以它不知道那五个函数会落在哪个模块、签名长什么样。这里
 只认 `docs/接口.md` 第 9 节写下的**五个名字**：
 
-    pre_validate  add_peer_stage  add_time  insert_comm_nodes  validate_comm
+    pre_validate  add_peer_stage  insert_comm_nodes  add_time  validate_comm
 
 找法有两步：先试几个顺理成章的模块路径，再在 `flexsched` 包里按名字扫一遍（扫的是
 **名字**，不是实现——裁判仍然没有读它的代码）。签名也按两种都试：`f(plan, config)` 和
@@ -24,12 +24,14 @@ import importlib
 import inspect
 import pkgutil
 
-#: `docs/接口.md` 第 9 节的五个 pass，按该跑的顺序。
+#: 五个 pass，按该跑的顺序。顺序的口径在**决策表 4.12**：
+#: `add_time` 排在 `insert_comm_nodes` **之后**，于是它一视同仁地处理所有节点，
+#: 通信节点有自己的时长（取 `cost_comm`），链路代价不再是「边上的权重」。
 PASS_NAMES = (
     "pre_validate",
     "add_peer_stage",
-    "add_time",
     "insert_comm_nodes",
+    "add_time",
     "validate_comm",
 )
 

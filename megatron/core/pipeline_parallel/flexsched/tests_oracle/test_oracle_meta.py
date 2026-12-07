@@ -26,14 +26,15 @@ class TestPassesAreReachable(unittest.TestCase):
     def test_all_five_passes_were_found(self):
         self.assertEqual((), P.MISSING, P.why_missing())
 
-    def test_pass_names_match_the_interface_doc(self):
-        # 名字写死在这里，免得哪天悄悄换了名字而测试跟着换。
+    def test_pass_names_and_order_match_the_decision_table(self):
+        # 名字和**次序**都写死在这里，免得哪天悄悄改了而测试跟着改。
+        # 次序的口径是决策表 4.12：add_time 在 insert_comm_nodes 之后。
         self.assertEqual(
             (
                 "pre_validate",
                 "add_peer_stage",
-                "add_time",
                 "insert_comm_nodes",
+                "add_time",
                 "validate_comm",
             ),
             P.PASS_NAMES,

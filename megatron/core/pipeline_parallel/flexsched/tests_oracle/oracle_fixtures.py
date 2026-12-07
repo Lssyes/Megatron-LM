@@ -492,16 +492,28 @@ def oracle_check_p7_no_deadlock(plan) -> list:
 def oracle_check_p8_times(plan, config: GraphConfig, check_duration: bool = True) -> list:
     """性质 8 时间自洽：`start_time` 不早于所有前驱的 `end_time`，跨 stage 还要加 `cost_comm`。
 
-    三件事分开量：
+    四件事分开量：
 
-    * 每个计算节点都得有时间，且 `end - start` 等于本 stage 的 `cost_f` / `cost_b`
-      （`check_duration`）。**不量这一条的话，“所有时间一律填 0" 这种实现能骗过
-      性质 8**：0 >= 0 处处成立。
-    * 同一个 stage 里计算节点按程序序不重叠（哑执行器是串行的）。
+    * **每个节点**都得有时间——通信节点也要。按**决策表 4.12**，`add_time` 排在
+      `insert_comm_nodes` **之后**，它一视同仁地处理所有节点，所以收发节点跑完也必须
+      带着时间；留 `None` 就是漏算。
+    * 时长（`check_duration`）：计算节点取本 stage 的 `cost_f` / `cost_b`，**通信节点取
+      那条链路的 `cost_comm[min(本端 stage, 对端 stage)]`**（决策表 4.12：链路代价从
+      「边上的权重」挪到了节点自己的时长里）。**不量时长的话，“所有时间一律填 0”这种
+      实现能骗过性质 8**：0 >= 0 处处成立。
+    * 次序，分两种节点说。**计算节点**在同一个 stage 里按程序序不重叠（哑执行器是串行
+      的）。**通信节点不要求串行**：按决策表 4.11，连续的一段通信节点被攒成**一批**用
+      `batch_isend_irecv` 提交，一批是一次 rendezvous——那是一个并发的操作，批里 N 个
+      节点共用一个时间窗，不是各占一段。所以这里只要求通信节点「不早于它前面最近的那个
+      计算节点跑完」（批是在那个点挂上的），以及「消费某个 `RECV` 的计算节点不早于那个
+      `RECV` 结束」。
+      （这一条我一开始写成了「所有节点一律串行」，被 `impl-a` 的实现照出来是错的：
+      串行会把一批 N 个收发算成 N 个 `cost_comm`，既不合物理，也正好在「慢链路」这个
+      本项目要研究的维度上把时间模型做成悲观的。见 002 回执。）
     * 数据依赖：本 stage 的前驱直接比；跨 stage 的前驱要再加上那条链路的 `cost_comm`。
-
-    通信节点的时间 pass 3 不一定填（它排在 pass 4 之前，那会儿收发节点还不存在），所以
-    通信节点只在它确实有时间的时候才量。
+      这一条在新顺序下**仍然成立且不是重复计数**：跨 stage 的那条路径现在要穿过
+      `SEND` 和 `RECV` 两个节点，而它们各自的时长就是 `cost_comm`，所以
+      「前驱的 end 加一个 `cost_comm`」是这条路径的一个下界，取等号时最紧。
     """
     bad = []
     pos = {}
@@ -509,28 +521,72 @@ def oracle_check_p8_times(plan, config: GraphConfig, check_duration: bool = True
         for k, node in enumerate(seq):
             if node.op.is_computation():
                 pos[node.key()] = (s, k, node)
+
+    def _want_duration(stage, node):
+        """这个节点该有多长；拿不准返回 `None`（不量）。"""
+        if node.op is OpType.F:
+            return config.cost_f[stage]
+        if node.op is OpType.BW:
+            return config.cost_b[stage]
+        peer = node.comm_peer_stage
+        if peer is None:
+            return None  # 对端没填，性质 5 会报，这里不重复报
+        link = min(stage, peer)
+        if not 0 <= link < len(config.cost_comm):
+            return None
+        return config.cost_comm[link]
+
+    consumed_by = {OpType.RECV_ACT: OpType.F, OpType.RECV_GRAD: OpType.BW}
     for s, seq in enumerate(plan.stages):
-        prev = None
+        prev_compute = None  # 本 stage 上一个计算节点
+        pending_recvs = []  # 还没碰到消费者的 RECV
         for node in seq:
-            if not node.op.is_computation():
-                continue
             if node.start_time is None or node.end_time is None:
-                bad.append("stage %d 上 %s 的时间没填（start=%r end=%r）" % (s, _fmt(node), node.start_time, node.end_time))
-                prev = node
-                continue
-            want = config.cost_f[s] if node.op is OpType.F else config.cost_b[s]
-            if check_duration and abs((node.end_time - node.start_time) - want) > TIME_TOL:
                 bad.append(
-                    "stage %d 上 %s 的时长是 %r，应当是本 stage 的 cost %r"
-                    % (s, _fmt(node), node.end_time - node.start_time, want)
+                    "stage %d 上 %s 的时间没填（start=%r end=%r）"
+                    % (s, _fmt(node), node.start_time, node.end_time)
                 )
-            if prev is not None and prev.end_time is not None:
-                if node.start_time < prev.end_time - TIME_TOL:
+                if node.op.is_computation():
+                    prev_compute = node
+                continue
+            if node.end_time < node.start_time - TIME_TOL:
+                bad.append(
+                    "stage %d 上 %s 的 end_time %r 早于 start_time %r"
+                    % (s, _fmt(node), node.end_time, node.start_time)
+                )
+            want = _want_duration(s, node)
+            if check_duration and want is not None:
+                if abs((node.end_time - node.start_time) - want) > TIME_TOL:
+                    which = "本 stage 的 cost" if node.op.is_computation() else "该链路的 cost_comm"
                     bad.append(
-                        "stage %d 上 %s 的 start_time %r 早于它前一个节点 %s 的 end_time %r"
-                        % (s, _fmt(node), node.start_time, _fmt(prev), prev.end_time)
+                        "stage %d 上 %s 的时长是 %r，应当是%s %r"
+                        % (s, _fmt(node), node.end_time - node.start_time, which, want)
                     )
-            prev = node
+            # 通信节点：不早于它前面最近那个计算节点跑完（那一批是在那个点挂上的）。
+            # 批内的若干收发可以共用一个时间窗，所以**不**要求它们彼此串行。
+            if prev_compute is not None and prev_compute.end_time is not None:
+                if node.start_time < prev_compute.end_time - TIME_TOL:
+                    bad.append(
+                        "stage %d 上 %s 的 start_time %r 早于它前面最近的计算节点 %s 的 "
+                        "end_time %r" % (s, _fmt(node), node.start_time, _fmt(prev_compute), prev_compute.end_time)
+                    )
+            if node.op.is_computation():
+                # 消费某个 RECV 的计算节点，不能早于那个 RECV 结束。
+                for recv in pending_recvs:
+                    if (
+                        consumed_by.get(recv.op) is node.op
+                        and recv.layer_group == node.layer_group
+                        and recv.mb == node.mb
+                        and recv.end_time is not None
+                        and node.start_time < recv.end_time - TIME_TOL
+                    ):
+                        bad.append(
+                            "stage %d 上 %s 的 start_time %r 早于它消费的 %s 的 end_time %r"
+                            % (s, _fmt(node), node.start_time, _fmt(recv), recv.end_time)
+                        )
+                prev_compute = node
+            elif node.op.is_recv():
+                pending_recvs.append(node)
     for s, seq in enumerate(plan.stages):
         for node in seq:
             if not node.op.is_computation() or node.start_time is None:
@@ -640,10 +696,23 @@ class Mutant:
     still_clean: tuple = ()
     same_multiset_as: object = None
     localize_alts: tuple = ()
+    localize_any_op_at: tuple = ()
 
     def localize_candidates(self) -> tuple:
-        """全部可接受的定位信息，报错消息对上任意一个就算过。"""
-        return (self.localize,) + tuple(self.localize_alts)
+        """全部可接受的定位信息，报错消息对上任意一个就算过。
+
+        `localize_any_op_at` 里的 `(stage, mb)` 表示「说出这个 stage 上这个微批的**任何
+        一个**节点都算」。成环要它：按决策表 4.12 的新顺序，`add_time` 在插收发之后才跑，
+        于是它看到的图里有通信节点，**卡住的往往就是通信节点**（`SEND_ACT` 在等对端那一
+        批）。裁判不该规定必须点名环上的哪一个、更不该规定必须是计算节点——那等于照着某
+        一份实现的输出去写断言。要求仍然是实的：说出的 stage 和微批必须真在环上，而且得
+        带一个合法的 op 名，一句「有环」是过不了的。
+        """
+        out = [self.localize] + list(self.localize_alts)
+        for where, mb in self.localize_any_op_at:
+            for op in ("F", "BW", "SEND_ACT", "RECV_ACT", "SEND_GRAD", "RECV_GRAD"):
+                out.append({"where": where, "mb": mb, "op": op})
+        return tuple(out)
 
 
 def _find(seq, op: OpType, mb: int) -> int:
@@ -902,13 +971,10 @@ def build_mutants() -> list:
             config=make_config(2, 2),
             checker="add_time",
             localize={"where": 0, "mb": 0, "op": "BW"},
-            localize_alts=(
-                {"where": 0, "mb": 1, "op": "F"},
-                {"where": 1, "mb": 1, "op": "F"},
-                {"where": 1, "mb": 1, "op": "BW"},
-                {"where": 1, "mb": 0, "op": "F"},
-                {"where": 1, "mb": 0, "op": "BW"},
-            ),  # 环上的任何一个节点
+            # 环上的 (stage, 微批)；op 不限。新顺序下 `add_time` 看到的图里有通信节点，
+            # 卡住的往往就是通信节点（`SEND_ACT` 在等对端那一批），裁判不该规定点名环上
+            # 的哪一个、也不该规定必须是计算节点。
+            localize_any_op_at=((0, 0), (0, 1), (1, 0), (1, 1)),
             broken="stage 0 按 mb0、mb1 的顺序串行跑，stage 1 倒过来按 mb1、mb0 跑。环是："
             "stage0 的 BW(mb0) 要等 stage1 的 BW(mb0)，它在 stage1 的列表里排在 F(mb1) 后面，"
             "而 F(mb1) 要等 stage0 的 F(mb1)，后者在 stage0 的列表里排在 BW(mb0) 后面。",
@@ -932,13 +998,8 @@ def build_mutants() -> list:
             config=make_config(2, 4),
             checker="add_time",
             localize={"where": 1, "mb": 2, "op": "F"},
-            localize_alts=(
-                {"where": 1, "mb": 1, "op": "F"},
-                {"where": 1, "mb": 1, "op": "BW"},
-                {"where": 1, "mb": 0, "op": "BW"},
-                {"where": 0, "mb": 0, "op": "BW"},
-                {"where": 0, "mb": 2, "op": "F"},
-            ),  # 环上的任何一个节点
+            # 环上的 (stage, 微批)；op 不限，理由同上一条。
+            localize_any_op_at=((1, 2), (1, 1), (1, 0), (0, 0), (0, 1), (0, 2)),
             broken="在合法的 1F1B 上，只把 stage 1 的 BW(mb=0) 和 F(mb=2) 对调。环是：stage1 的 "
             "F(mb2) 要等 stage0 的 F(mb2)，后者排在 stage0 的 BW(mb0) 之后，而 BW(mb0) 要等 stage1 的 "
             "BW(mb0)，它现在排在 F(mb2) 之后。两个节点换一下位置，节点的多重集不变，每个 stage 内 F "
@@ -1034,8 +1095,13 @@ def build_mutants() -> list:
             config=make_config(2, 1),
             checker="validate_comm",
             localize={"where": 1, "mb": 0, "op": "SEND_ACT"},
+            # 多插的是**一对**，点名哪一头都算。另外这条反例顺带也破了性质 6：那个多出来的
+            # RECV_ACT 落在它名义上的消费者 F 之后（同 stage 的 F → BW 边上，“谁消费这个
+            # 多余的 RECV_ACT”本身就是说不清的）。所以检查器把它报成「接收排在消费者之后」
+            # 也是实话，不算说不清——这一条不是“只坏一处”的那种反例。
+            localize_alts=({"where": 1, "mb": 0, "op": "RECV_ACT"},),
             broken="最后一个层组的 F → BW 是同 stage 的边，不该有通信节点。这里在 stage 1 上给它插了"
-            "一对 comm_peer_stage 都指向自己的 SEND_ACT / RECV_ACT。",
+            "一对 comm_peer_stage 都指向自己的 SEND_ACT / RECV_ACT。（它同时也破了性质 6。）",
             catches="抓住“对每条依赖边都插一对收发、不判断前驱是不是在本 stage”的实现。自己给自己"
             "发在真机上就是一个 rank 和自己收发，NCCL 直接挂住。",
         )
@@ -1052,7 +1118,7 @@ def build_mutants() -> list:
             severity="明显坏",
             plan=plan,
             config=make_config(2, 2),
-            checker="add_time_or_validate_comm",
+            checker="validate_comm",
             localize={"where": 1, "mb": 1, "op": "RECV_ACT"},
             broken="stage 1 上所有 RECV_ACT 都挪到了列表最后，排在消费它们的 F 之后。",
             catches="抓住“只要收发配得上就算过”的实现——配对是对的，位置是错的。运行时是哑执行器，"
@@ -1072,7 +1138,7 @@ def build_mutants() -> list:
             severity="刚好坏一点",
             plan=plan,
             config=make_config(4, 8),
-            checker="add_time_or_validate_comm",
+            checker="validate_comm",
             localize={"where": 2, "mb": 5, "op": "RECV_ACT"},
             broken="stage 2 上只有 mb=5 的 RECV_ACT 和它的消费者 F(mb=5) 换了位置，别的都没动。",
             catches="抓住“抽查”或“只看第一个 RECV”的实现。",
@@ -1201,31 +1267,65 @@ MUTANTS = build_mutants()
 
 
 def _naive_times(plan, config: GraphConfig):
-    """给一份只有计算节点的计划算一套**正确**的时间，用来当性质 8 的底板。
+    """给一份计划算一套**正确**的时间，用来当性质 8 的底板。只有计算节点的和带收发的都行。
 
-    这是裁判自己的那份离散事件模拟：按最长路径松弛到不动点。只在本文件内用于造“坏时间"
-    反例，不是给被测代码用的参考实现——`impl-a` 的 pass 3 自己算自己的。
+    这是裁判自己的那份离散事件模拟：按最长路径松弛到不动点。只在本文件内用于造“坏时间”
+    反例，**也用来证明 `oracle_check_p8_times` 那几条要求是能被满足的**——加一条谁都
+    满足不了的断言，比不加更糟。不是给被测代码用的参考实现：`impl-a` 的 `add_time`
+    自己算自己的。
+
+    模型按**决策表 4.12**：每个节点有自己的时长（计算节点取 `cost_f` / `cost_b`，通信
+    节点取那条链路的 `cost_comm`），链路代价**不**再挂在边上。前驱有三种：同 stage 的
+    上一个节点（程序序）、计算节点的数据前驱、`RECV` 配对的那个 `SEND`。
+
+    注意这里取的是「`RECV` 等 `SEND` 跑完」这一种读法（于是一次跨 stage 传输一共花两个
+    `cost_comm`）。另一种读法是两头同时占 `[t, t+cost_comm]`（一共一个）。
+    `oracle_check_p8_times` 对两种都放行——它要求的是「不早于前驱的 end 加一个
+    `cost_comm`」这个**下界**，两种读法都满足。裁判不替实现选模型。
     """
     plan = copy.deepcopy(plan)
     pos = {}
     for s, seq in enumerate(plan.stages):
         for k, node in enumerate(seq):
-            pos[node.key()] = (s, k)
-    for _ in range(len(pos) + 2):
+            if node.op.is_computation():
+                pos[node.key()] = (s, k)
+    sends = {}
+    for s, seq in enumerate(plan.stages):
+        for k, node in enumerate(seq):
+            if node.op.is_send():
+                sends[node.comm_pair_id] = (s, k)
+    total = sum(len(seq) for seq in plan.stages)
+    for _ in range(total + 2):
         changed = False
         for s, seq in enumerate(plan.stages):
             for k, node in enumerate(seq):
-                want = config.cost_f[s] if node.op is OpType.F else config.cost_b[s]
+                if node.op is OpType.F:
+                    want = config.cost_f[s]
+                elif node.op is OpType.BW:
+                    want = config.cost_b[s]
+                else:
+                    want = config.cost_comm[min(s, node.comm_peer_stage)]
                 start = 0.0
                 if k > 0:
                     start = max(start, seq[k - 1].end_time or 0.0)
-                key = node.get_prev_key(plan.num_layer_groups)
-                if key is not None and key in pos:
-                    ps, pk = pos[key]
-                    pend = plan.stages[ps][pk].end_time
-                    if pend is not None:
-                        extra = config.cost_comm[min(ps, s)] if ps != s else 0.0
-                        start = max(start, pend + extra)
+                if node.op.is_computation():
+                    key = node.get_prev_key(plan.num_layer_groups)
+                    if key is not None and key in pos:
+                        ps, pk = pos[key]
+                        pend = plan.stages[ps][pk].end_time
+                        if pend is not None:
+                            # 跨 stage 时照旧加一个 cost_comm。带收发节点的计划里这是多算
+                            # 的（那两个节点自己的时长已经把链路代价算进去了），但**只有
+                            # 计算节点的计划里没人替它算**，而性质 8 对这种计划照样要求
+                            # 「不早于前驱的 end 加一个 cost_comm」。多算不影响任何断言：
+                            # 时长是精确比的，次序和数据依赖都是下界（`>=`）。
+                            extra = config.cost_comm[min(ps, s)] if ps != s else 0.0
+                            start = max(start, pend + extra)
+                elif node.op.is_recv() and node.comm_pair_id in sends:
+                    ss, sk = sends[node.comm_pair_id]
+                    send_end = plan.stages[ss][sk].end_time
+                    if send_end is not None:
+                        start = max(start, send_end)
                 if node.start_time is None or start > node.start_time:
                     node.start_time = start
                     node.end_time = start + want
@@ -1281,6 +1381,49 @@ def build_time_mutants() -> list:
             "抓住“算时间时忘了跨 stage 要加 cost_comm”的实现——这是接口文档第 9 节 pass 3 明确要求"
             "的一件事，忘了它算出来的时间会偏乐观，H-1F1B 的预热数本来就靠 cost_comm 定，时间表偏了"
             "就看不出慢链路的影响。",
+        )
+    )
+
+    # 下面两个冲着**新顺序**来：按决策表 4.12，`add_time` 排在 `insert_comm_nodes` 之后，
+    # 所以通信节点跑完也必须带着时间，时长取那条链路的 `cost_comm`。
+    comm_config = make_config(4, 4)
+    comm_base = _naive_times(canonical_comm_plan(4, 4), comm_config)
+
+    plan = copy.deepcopy(comm_base)
+    for seq in plan.stages:
+        for node in seq:
+            if node.op.is_communication():
+                node.start_time = None
+                node.end_time = None
+    out.append(
+        (
+            "p8_明显_通信节点的时间没填",
+            "明显坏",
+            plan,
+            comm_config,
+            "计算节点的时间都对，但所有通信节点的 start_time / end_time 还是 None。",
+            "抓住“沿用旧顺序、只给计算节点算时间”的实现。旧顺序下 `add_time` 在插收发之前跑，"
+            "通信节点那会儿还不存在；新顺序下它一视同仁地处理所有节点，留 None 就是漏算。",
+        )
+    )
+
+    plan = copy.deepcopy(comm_base)
+    hit = False
+    for seq in plan.stages:
+        for node in seq:
+            if node.op.is_communication() and not hit:
+                node.end_time = node.start_time  # 时长变成 0
+                hit = True
+    assert hit, "反例构造出错：没找到通信节点"
+    out.append(
+        (
+            "p8_刚好_一个通信节点的时长是0而不是cost_comm",
+            "刚好坏一点",
+            plan,
+            comm_config,
+            "只有一个通信节点的时长被改成 0，别的节点一个没动。",
+            "抓住“给通信节点填了时间、但时长取了 0 或者取了 cost_f”的实现。链路代价在新顺序下"
+            "就挂在这个时长上（决策表 4.12：不再是边上的权重），取错了整条时间线就看不出慢链路。",
         )
     )
     return out

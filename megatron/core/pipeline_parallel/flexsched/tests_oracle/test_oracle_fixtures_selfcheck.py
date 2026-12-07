@@ -78,6 +78,22 @@ class TestCanonicalPlansAreLegal(unittest.TestCase):
             with self.subTest(S=num_stages, M=num_microbatches):
                 self.assertEqual([], F.oracle_check_p8_times(plan, config))
 
+    def test_timed_comm_plan_satisfies_property_8(self):
+        """性质 8 对通信节点的那几条要求**是能被满足的**。
+
+        这一条不是走形式。按决策表 4.12，我在性质 8 里新加了「通信节点也必须有时间、
+        时长取 `cost_comm`」。加一条谁都满足不了的断言，比不加更糟——那会把 `impl-a`
+        永远钉在红的上面，而它怎么改都没用。所以这里拿一份**带收发节点的**合法计划、
+        配上裁判自己算的时间，证明这几条凑在一起是自洽的。
+        """
+        for num_stages, num_microbatches in SIZES:
+            config = F.make_config(num_stages, num_microbatches)
+            plan = F._naive_times(
+                F.canonical_comm_plan(num_stages, num_microbatches), config
+            )
+            with self.subTest(S=num_stages, M=num_microbatches):
+                self.assertEqual([], F.oracle_check_p8_times(plan, config))
+
 
 class TestEveryMutantReallyBreaksItsProperty(unittest.TestCase):
     """每个反例都要真的破坏它声称的那条性质，而且只坏在声称的地方。"""
