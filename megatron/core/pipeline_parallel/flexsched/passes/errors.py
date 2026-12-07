@@ -7,8 +7,11 @@
 
 * `PlanValidationError`（`ValueError` 的子类）：静态检查发现计划本身写错了。
   `pre_validate`、`add_peer_stage`、`insert_comm_nodes` 用它。
-* `DependencyCycleError`（`RuntimeError` 的子类）：模拟推进
-  时走不动了。`add_time` 和 `validate_comm` 用它们。
+* `DependencyCycleError`（`RuntimeError` 的子类）：`add_time` 的离散事件模拟推进不
+  下去了 —— 依赖有环，或者有节点不可达。**非阻塞之后通信死锁也归它**（技术方案
+  12.3a：死锁退化成依赖环），所以环上含通信边时它的消息会**明说这份计划会死锁**并指出
+  那条边；原来那个 `CommDeadlockError` 已经删掉 —— 一个永不被抛出的异常类是陷阱，
+  下一个人会写一个永远进不去的 `except`。
 
 为什么静态错用 `ValueError`、模拟走不动用 `RuntimeError`：本包已落地的
 `graph.py` / `plan_io.py` 对"输入写错了"一律抛 `ValueError`，这里跟着它；而
@@ -41,19 +44,6 @@ class MissingDependencyError(PlanValidationError):
 
 class DependencyCycleError(RuntimeError):
     """`add_time` 的离散事件模拟扫不动了：依赖有环，或者有节点不可达。"""
-
-
-class CommDeadlockError(RuntimeError):
-    """通信死锁。**非阻塞模型下本包不再抛它**（技术方案 12.3、12.3a）。
-
-    非阻塞之后 post 永不阻塞，循环等待只可能出现在消费点，而消费点之间的先后就是依赖
-    图 —— 于是通信死锁**并进依赖环**，由 `add_time` 抛 `DependencyCycleError`。原来
-    `validate_comm` 那段会合点模拟和 `add_time` 里按根因分类那一段都删掉了。
-
-    **留着这个类型只是为了不悄悄拆掉别的角色可能 import 的公开符号**；要不要删，监工裁
-    （已在卡 004 的回执里报）。它当初没有写错：阻塞语义下它是真实存在的一类失败，而且
-    正是它把"δ≥3 死锁"照出来，那个发现才换来决策表 1.4a。
-    """
 
 
 def locate(stage: int, index: int, node: Node) -> str:

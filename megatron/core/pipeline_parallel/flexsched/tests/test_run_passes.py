@@ -88,16 +88,29 @@ class RunPassesTest(unittest.TestCase):
             ],
         )
 
-    def test_stalling_is_always_a_dependency_cycle_now(self):
-        """非阻塞之后"扫不动"只有一种根因：依赖环（技术方案 12.3、12.3a）。
+    def test_a_cycle_through_a_communication_edge_is_called_a_deadlock(self):
+        """环上有通信边时，报错要**明说这份计划会死锁**，并指出那条边。
 
-        卡 002 加过一套"按根因分依赖环 / 通信死锁"的判定，那是阻塞模型下的需要；现在
-        post 不阻塞、通信死锁并进依赖环，所以只剩一种，判定那套也删了。
+        手写流水线调度方案的人撞上的就是死锁；"依赖图上有环"是机器的说法。异常类型只有
+        `DependencyCycleError` 一个（原来那个 `CommDeadlockError` 已删：永不被抛出的异常
+        类是陷阱），**可读性靠消息补回来**。
         """
         cycle = fx.cycle_plan()
         with self.assertRaises(DependencyCycleError) as caught:
             run_passes(cycle, fx.config_for(cycle))
-        self.assertIn("依赖有环", str(caught.exception))
+        message = str(caught.exception)
+        self.assertIn("这份计划会死锁", message)
+        self.assertIn("环上的通信边：", message)
+        # 那条边要说出 comm_pair_id 和两端分别是谁。
+        self.assertIn("comm_pair_id=0", message)
+        self.assertIn("收这端是 stage 0", message)
+        self.assertIn("发那端是 stage 1", message)
+        self.assertIn("op=RECV_GRAD", message)
+        self.assertIn("op=SEND_GRAD", message)
+        # 环本身也走一圈列出来。
+        self.assertIn("互等的环（按 stage 走一圈）：", message)
+        self.assertIn("stage 0 → stage 1", message)
+        self.assertIn("stage 1 → stage 0", message)
 
     def test_a_reordered_stage_is_no_longer_a_deadlock(self):
         """阻塞模型下判通信死锁的那份"把两个微批的前向排反"的计划，现在应当通过。

@@ -317,6 +317,9 @@ class NonBlockingPostTest(unittest.TestCase):
             add_time(plan, fx.config_for(plan))
         message = str(caught.exception)
         self.assertIn("非阻塞模型下通信不会卡住游标", message)
+        # 前驱压根不在计划里，所以找不出互等的环 —— 这时该说"有节点不可达"，不是死锁。
+        self.assertIn("有节点不可达", message)
+        self.assertNotIn("这份计划会死锁", message)
         # 两个卡住的队首都是计算节点，而且各自说清在等什么：
         # 一个在等某个接收到达（消费点），一个在等前驱。
         self.assertIn("在等它要消费的那个 RECV_GRAD", message)
@@ -343,6 +346,10 @@ class AddTimeNegativeTest(unittest.TestCase):
             add_time(plan, config)
         message = str(caught.exception)
         self.assertIn("依赖有环", message)
+        # 只有计算节点的计划，环上没有通信边 —— 这时**不**该说"会死锁"，
+        # 那是另一种情形（见 test_run_passes 里那条）。
+        self.assertIn("环上没有通信边", message)
+        self.assertNotIn("这份计划会死锁", message)
         # 8 个节点里只有 stage 0 的 F(0, mb0) 排上了，剩下 7 个全挂住。
         self.assertIn("还有 7 个节点排不上", message)
         # 两边各自卡在哪个节点、在等谁，都要说出来。

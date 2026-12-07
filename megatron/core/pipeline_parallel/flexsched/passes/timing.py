@@ -146,9 +146,7 @@ def add_time(plan: Plan, config: GraphConfig) -> Plan:
         if _all_done(cursors, plan):
             return plan
         if not progressed:
-            raise DependencyCycleError(
-                _stall_message(plan, cursors, scheduled, recv_for)
-            )
+            raise _stall_error(plan, cursors, scheduled, recv_for, peer_at)
 
 
 def _check_shapes(plan: Plan, config: GraphConfig) -> None:
@@ -291,10 +289,20 @@ def _all_done(cursors, plan: Plan) -> bool:
     )
 
 
-def _stall_message(plan: Plan, cursors, scheduled, recv_for) -> str:
-    """扫不动时的报错信息：每个 stage 卡在哪个节点、在等什么。
+def _stall_error(plan: Plan, cursors, scheduled, recv_for, peer_at):
+    """扫不动时抛的那个异常，**消息要说人话**。
 
-    卡住的队首一定是**计算节点** —— post 不阻塞，通信节点不会卡住游标（12.3）。
+    类型只有 `DependencyCycleError` 一个（原来那个 `CommDeadlockError` 删了：非阻塞之后
+    通信死锁退化成依赖环，一个永不被抛出的异常类是陷阱）。但**环的拓扑是机器的说法，
+    死锁是人的说法**：手写流水线调度方案的人撞上的就是死锁。所以：
+
+    > **只要互等的环上有至少一条通信边，消息就明说"这份计划会死锁"**，并指出环上那条
+    > 通信边 —— 哪个 `comm_pair_id`、两端分别是谁。
+
+    环怎么找出来的：卡住的 stage 只可能卡在**队首**（`post` 不阻塞，所以队首一定是计算
+    节点）。队首 `H_s` 没满足的下界指向某个还没排上的节点，那个节点在 stage t 的队首或
+    其后，所以 `H_s` 要等 `H_t` —— 于是"谁等谁"是一张**至多 S 个点**的小图，在它上面走
+    一遍就能把环抠出来。没找出环就是"有节点不可达"（例如前驱压根不在计划里），消息照实说。
     """
     position_of = {}
     for stage, nodes in enumerate(plan.stages):
@@ -302,53 +310,180 @@ def _stall_message(plan: Plan, cursors, scheduled, recv_for) -> str:
             if node.op.is_computation():
                 position_of[node.key()] = (stage, index)
 
-    stuck = sum(len(nodes) - cursors[s] for s, nodes in enumerate(plan.stages))
-    lines = [
-        f"add_time 扫不动了：还有 {stuck} 个节点排不上，说明依赖有环或者有节点不可达。"
-        f"非阻塞模型下通信不会卡住游标（技术方案 12.3），所以卡住的一定是计算节点。"
-        f"各 stage 卡住的位置："
-    ]
+    waits = {}
+    details = []
     for stage, nodes in enumerate(plan.stages):
         index = cursors[stage]
         if index >= len(nodes):
-            lines.append(f"  stage {stage}：全部排完")
+            details.append(f"  stage {stage}：全部排完")
             continue
         node = nodes[index]
-        lines.append(
-            f"  {locate(stage, index, node)} "
-            f"{_waiting_for(node, plan, stage, index, scheduled, recv_for, position_of)}"
+        unmet = _unmet_bounds(
+            plan, stage, index, node, scheduled, recv_for, peer_at, position_of
         )
-    return "\n".join(lines)
+        waits[stage] = unmet
+        details.append(
+            f"  {locate(stage, index, node)} "
+            + ("；".join(bound["text"] for bound in unmet) or "没有未满足的下界（本不该卡住）")
+        )
+
+    cycle = _find_cycle(waits)
+    comm_edges = [edge for edge in cycle if edge["kind"] == "comm"]
+    stuck = sum(len(nodes) - cursors[s] for s, nodes in enumerate(plan.stages))
+
+    lines = []
+    if comm_edges:
+        lines.append(
+            f"add_time 扫不动了：还有 {stuck} 个节点排不上。"
+            f"**这份计划会死锁**：有一组 stage 在互等，而且这个环上有通信边 —— "
+            f"谁也等不到对端把数据发出来。"
+            f"（机器的说法是「依赖图上有环」，对手写调度方案的人来说它的表现就是死锁。）"
+        )
+        lines.append("环上的通信边：")
+        for edge in comm_edges:
+            lines.append(f"  {edge['edge_text']}")
+    elif cycle:
+        lines.append(
+            f"add_time 扫不动了：还有 {stuck} 个节点排不上，说明**依赖有环**"
+            f"（环上没有通信边，纯粹是计算节点之间互等）。"
+        )
+    else:
+        lines.append(
+            f"add_time 扫不动了：还有 {stuck} 个节点排不上，而且没找出互等的环，"
+            f"所以是**有节点不可达**（例如前驱压根不在计划里）。"
+        )
+    if cycle:
+        lines.append("互等的环（按 stage 走一圈）：")
+        for edge in cycle:
+            lines.append(f"  stage {edge['from']} → stage {edge['to']}：{edge['text']}")
+    lines.append(
+        "非阻塞模型下通信不会卡住游标（技术方案 12.3），所以卡住的一定是计算节点。"
+        "各 stage 卡住的位置："
+    )
+    lines.extend(details)
+    return DependencyCycleError("\n".join(lines))
 
 
-def _waiting_for(node, plan: Plan, stage, index, scheduled, recv_for, position_of) -> str:
-    """这个队首在等什么。**把所有没满足的下界都说出来**，不要只说第一个。
+def _unmet_bounds(plan, stage, index, node, scheduled, recv_for, peer_at, position_of):
+    """这个队首有哪些下界没满足。**所有**没满足的都列出来，不要只说第一个。
 
-    一个节点可能同时缺前驱和缺数据（例如前驱被删掉了，而对端也因此没 post）。只报一个
-    会把人指向错误的方向 —— 卡 003 的教训就是"报错要说得出是哪个节点"，这里是它的延伸：
-    **报错要说得出是哪一条下界没满足。**
+    一个节点可能同时缺前驱和缺数据（例如前驱被删了，对端也因此没 post）。只报一个会把
+    人指向错误的方向。
     """
-    reasons = []
+    unmet = []
 
     prev_key = node.get_prev_key(plan.num_layer_groups)
     if prev_key is None:
-        reasons.append("没有前驱")
+        pass
     elif prev_key in scheduled:
-        reasons.append(f"前驱 {fmt_key(prev_key)} 已经排完了（这一条本不该卡住）")
+        unmet.append(
+            {"kind": "dep", "to": None,
+             "text": f"前驱 {fmt_key(prev_key)} 已经排完了（这一条本不该卡住）"}
+        )
     elif prev_key in position_of:
         prev_stage, prev_index = position_of[prev_key]
-        reasons.append(
-            f"在等前驱 {fmt_key(prev_key)}，它是 stage {prev_stage} 第 {prev_index} "
-            f"个节点，也还没排上"
+        unmet.append(
+            {
+                "kind": "dep",
+                "to": prev_stage,
+                "text": (
+                    f"在等前驱 {fmt_key(prev_key)}，它是 stage {prev_stage} 第 "
+                    f"{prev_index} 个节点，也还没排上"
+                ),
+            }
         )
     else:
-        reasons.append(f"在等前驱 {fmt_key(prev_key)}，但计划里没有这个节点")
+        unmet.append(
+            {"kind": "dep", "to": None,
+             "text": f"在等前驱 {fmt_key(prev_key)}，但计划里没有这个节点"}
+        )
 
     found = recv_for.get((stage, index))
     if found is not None:
-        recv, _ = found
-        reasons.append(
-            f"在等它要消费的那个 {recv.op.name}（comm_pair_id={recv.comm_pair_id}）的数据，"
-            f"而对端 stage {recv.comm_peer_stage} 还没 post 配对的发送"
-        )
-    return "；".join(reasons)
+        recv, recv_position = found
+        send_position = peer_at.get(recv_position)
+        if send_position is not None:
+            send_stage, send_index = send_position
+            send = plan.stages[send_stage][send_index]
+            if send.start_time is None:
+                unmet.append(
+                    {
+                        "kind": "comm",
+                        "to": send_stage,
+                        "text": (
+                            f"在等它要消费的那个 {recv.op.name}"
+                            f"（comm_pair_id={recv.comm_pair_id}）的数据，而对端 stage "
+                            f"{send_stage} 还没 post 配对的发送"
+                        ),
+                        "edge_text": (
+                            f"comm_pair_id={recv.comm_pair_id}："
+                            f"收这端是 {locate(stage, recv_position[1], recv)}，"
+                            f"发那端是 {locate(send_stage, send_index, send)} —— "
+                            f"发那端排不上，所以这端的数据永远不来"
+                        ),
+                    }
+                )
+    return unmet
+
+
+def _find_cycle(waits):
+    """在"卡住的 stage 互相等"这张小图上找一个环，返回环上的边（按顺序）。
+
+    **优先找含通信边的环。** 同一个卡死局面里往往同时存在两个环 —— 一个全是计算节点的
+    依赖边，一个经过通信边 —— 而对人有用的是后者（他撞上的是死锁）。所以：
+
+    1. 对每条通信边 `s → t`，看能不能从 `t` 走回 `s`；能就返回这个经过通信边的环；
+    2. 都不行再退回"任意环"（那就是纯计算节点互等）。
+
+    图至多 `num_stages` 个点、每个点至多两条出边，所以第 1 步最坏是 O(S²)，够便宜。
+    """
+    for stage in sorted(waits):
+        for bound in waits[stage]:
+            if bound["kind"] != "comm" or bound["to"] is None:
+                continue
+            edge = dict(bound)
+            edge["from"] = stage
+            back = _path(waits, bound["to"], stage, [], [])
+            if back is not None:
+                return [edge] + back
+    for stage in sorted(waits):
+        found = _walk(waits, stage, [], [])
+        if found:
+            return found
+    return []
+
+
+def _path(waits, source, target, seen, edges):
+    """从 `source` 沿"谁等谁"走回 `target` 的一条路径；走不到返回 `None`。"""
+    if source == target:
+        return edges
+    if source in seen or source not in waits:
+        return None
+    seen = seen + [source]
+    for bound in waits[source]:
+        if bound["to"] is None:
+            continue
+        edge = dict(bound)
+        edge["from"] = source
+        found = _path(waits, bound["to"], target, seen, edges + [edge])
+        if found is not None:
+            return found
+    return None
+
+
+def _walk(waits, stage, path_stages, path_edges):
+    if stage in path_stages:
+        return path_edges[path_stages.index(stage):]
+    if stage not in waits:
+        return []
+    path_stages = path_stages + [stage]
+    for bound in waits[stage]:
+        target = bound["to"]
+        if target is None:
+            continue
+        edge = dict(bound)
+        edge["from"] = stage
+        found = _walk(waits, target, path_stages, path_edges + [edge])
+        if found:
+            return found
+    return []
