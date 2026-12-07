@@ -51,6 +51,10 @@ CHECKER_CHAINS = {
     # 成环那两条要走到 `add_time`，而按决策表 4.12 它排在 `insert_comm_nodes` 之后，
     # 所以这里跑的是生产里的那一整截前缀，不是只跑 1→2→3。
     "add_time": (("pre_validate", "add_peer_stage", "insert_comm_nodes", "add_time"),),
+    # 通信造成的循环等待那两条，计划**本来就带着收发节点**（它们刻画的就是收发位置的
+    # 问题），所以不能再过一遍 `insert_comm_nodes`——那会把收发节点插两份。直接喂
+    # `add_time`：按 12.3a，死锁退化成依赖环，归它的离散事件模拟。
+    "add_time_on_comm_plan": (("add_time",),),
     "validate_comm": (("validate_comm",),),
 }
 

@@ -43,12 +43,34 @@ class TestPipelineOutput(unittest.TestCase):
     def test_output_satisfies_properties_1_to_7(self):
         for num_stages, num_microbatches in SIZES:
             plan, config = self._run(num_stages, num_microbatches)
-            for prop in range(1, 8):
+            for prop in F.SHAPE_PROPERTY_IDS:
                 label, check = F.ORACLE_PROPERTIES[prop]
                 with self.subTest(
                     S=num_stages, M=num_microbatches, prop=prop, label=label
                 ):
                     self.assertEqual([], check(plan, config))
+
+    def test_the_passes_preserve_the_three_header_fields(self):
+        """跑完五个 pass，`num_stages` / `num_microbatches` / `num_layer_groups` 必须还是我要的那个。
+
+        **等式**，按 12.3c 那张范围表：这是「结构」，不是「时间轴上的先后」。
+
+        为什么非要单独断言（这条是我拿决策表 4.18 自查自己的套子时查出来的洞）：
+        性质 2 的期望范围是 `range(plan.num_microbatches)` 和 `range(plan.num_layer_groups)`
+        —— **它从产出物里的字段推自己的期望**。那个字段要是被 pass 改了，性质 2 会跟着一起
+        挪门柱。1F1B 对账里我比过 header，但那是「产出物对产出物」，**两边都没钉到我传进去
+        的那个请求上**。所以这一条把「性质 2 的期望范围可信」从假定变成验过的。
+
+        按 4.18a，这里的权威是**输入**：我在问「产出物符不符合我要的规模」，而不是
+        「我以为的那个参数真的是那个值吗」——后者才该从产出物反推。
+        """
+        for num_stages, num_microbatches in SIZES:
+            plan, _ = self._run(num_stages, num_microbatches)
+            with self.subTest(S=num_stages, M=num_microbatches):
+                self.assertEqual(
+                    (num_stages, num_microbatches, num_stages),
+                    (plan.num_stages, plan.num_microbatches, plan.num_layer_groups),
+                )
 
     def test_output_has_exactly_the_expected_number_of_comm_nodes(self):
         for num_stages, num_microbatches in SIZES:
