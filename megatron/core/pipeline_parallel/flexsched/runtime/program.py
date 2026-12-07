@@ -25,6 +25,9 @@ grad sync 在哪一步打开         本 stage **最后一个** ``BW`` 之前（
 `custom_backward`（`schedules.py:238`）会断言 `output.numel() == 1`。本模块把
 ``DEALLOCATE`` 插在该微批的 ``SEND_ACT`` 之后；本 stage 没有 ``SEND_ACT``（末段）时紧跟在
 ``F`` 之后——上游在末段也是照样调的（`send_forward` 在末段是空操作）。
+
+**NVTX range 的名字也在这里算好**（卡 008），存在每条动作上，于是执行路上只是读一个字段，
+不做字符串格式化。名字的格式、以及为什么 ``WAIT_RECV_*`` 必须单独成一个 range，见 `marks.py`。
 """
 
 from __future__ import annotations
@@ -33,8 +36,8 @@ import enum
 from dataclasses import dataclass
 from typing import Optional
 
+from . import marks
 from ..graph import Node, OpType, Plan
-
 
 
 class ActionKind(enum.Enum):
@@ -65,12 +68,28 @@ class Action:
 
     `peer_stage` 会在构造时和 `op` 推出来的方向对一遍（见 `_communication_action`），
     对不上就报错——运行时按 `op` 决定往哪边发，所以这两者必须一致。
+
+    两个 `nvtx_*_name` 是**这一条动作要打的 NVTX range 名字，在这里就算好**，于是执行路上
+    只是读一个字段，不做字符串格式化（卡 008）。格式和十个 op 名见 `marks.py`。
+
+    * `nvtx_work_name`：包住这条动作**干的那件事**——`F`/`BW` 的计算，或 `POST_*` 的那一次
+      `isend`/`irecv` 调用。`DEALLOCATE` 和 `ENABLE_GRAD_SYNC` 没有（卡 008 没要这两个）。
+    * `nvtx_wait_name`：包住这条动作**开头那次 `handle.wait()`**，**单独成一个 range，不和
+      `nvtx_work_name` 合并**——`WAIT_RECV_*` 的跨度就是预测图里那条斜箭头的水平跨度，折进
+      计算 range 里叠图就没有可对的东西了。只有三种动作有：`FORWARD`（等收激活）、
+      `BACKWARD`（等收梯度）、`DEALLOCATE`（等发激活，12.2）。
+
+    两个字段只有本 stage 真的会做那件事时才填（比如末段不发激活，它的 `DEALLOCATE` 就没有
+    `nvtx_wait_name`）：填了却没人打的名字是个陷阱，而 `None` 配上执行器那边本来就有的
+    `if program.receives_activations` / `if buffers.holds(...)` 一一对应。
     """
 
     kind: ActionKind
     mb: Optional[int] = None
     peer_stage: Optional[int] = None
     comm_pair_id: Optional[int] = None
+    nvtx_work_name: Optional[str] = None
+    nvtx_wait_name: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -155,19 +174,58 @@ def build_stage_program(plan: Plan, stage: int) -> StageProgram:
     # 真正的 deadline 是 BACKWARD：`custom_backward` 断言 `output.numel() == 1`，所以必须
     # 在它之前 deallocate；而 deallocate 之前必须等到那次 isend（不然是 use-after-free）。
     # 于是顺序是：发 → …别的活…… → 等 send handle → deallocate → 反向。
+    # NVTX range 的名字在这里算好，执行路上只读字段（卡 008）。`receives_*` 要等遍历完才
+    # 算得出来，但"本 stage 收不收"这件事每个微批一致（`_uniform_presence` 就是在查这个），
+    # 所以这里直接按节点有没有来定：有 RECV_ACT 节点才填 FORWARD 的等待名字。
+    recvs_act = any(node.op is OpType.RECV_ACT for node in nodes)
+    recvs_grad = any(node.op is OpType.RECV_GRAD for node in nodes)
+
     for index, node in enumerate(nodes):
         if node.op is OpType.F:
             if first_forward_mb is None:
                 first_forward_mb = node.mb
-            actions.append(Action(kind=ActionKind.FORWARD, mb=node.mb))
+            actions.append(
+                Action(
+                    kind=ActionKind.FORWARD,
+                    mb=node.mb,
+                    nvtx_work_name=marks.pinned_range_name(marks.F, stage, node.mb),
+                    nvtx_wait_name=(
+                        marks.pinned_range_name(marks.WAIT_RECV_ACT, stage, node.mb)
+                        if recvs_act
+                        else None
+                    ),
+                )
+            )
             in_flight += 1
             peak_in_flight = max(peak_in_flight, in_flight)
         elif node.op is OpType.BW:
             # 先 deallocate（顺带等到那次 isend），再反向。
-            actions.append(Action(kind=ActionKind.DEALLOCATE, mb=node.mb))
+            actions.append(
+                Action(
+                    kind=ActionKind.DEALLOCATE,
+                    mb=node.mb,
+                    # 本 stage 这个微批真的发过激活，才有 send handle 要等。
+                    nvtx_wait_name=(
+                        marks.pinned_range_name(marks.WAIT_SEND_ACT, stage, node.mb)
+                        if node.mb in sends_by_mb
+                        else None
+                    ),
+                )
+            )
             if index == last_backward_index:
                 actions.append(Action(kind=ActionKind.ENABLE_GRAD_SYNC))
-            actions.append(Action(kind=ActionKind.BACKWARD, mb=node.mb))
+            actions.append(
+                Action(
+                    kind=ActionKind.BACKWARD,
+                    mb=node.mb,
+                    nvtx_work_name=marks.pinned_range_name(marks.BW, stage, node.mb),
+                    nvtx_wait_name=(
+                        marks.pinned_range_name(marks.WAIT_RECV_GRAD, stage, node.mb)
+                        if recvs_grad
+                        else None
+                    ),
+                )
+            )
             last_backward_mb = node.mb
             in_flight -= 1
         else:
@@ -221,6 +279,14 @@ def _communication_action(node: Node, stage: int, num_stages: int) -> Action:
         OpType.RECV_GRAD: ActionKind.RECV_BACKWARD,
         OpType.SEND_GRAD: ActionKind.SEND_BACKWARD,
     }
+    # 每种通信节点打哪个 range：包住的是 `isend` / `irecv` 那一次调用本身，所以时长应当 ≈0
+    # （12.3c：通信节点时长 0）。不为零说明 post 被阻塞了，那是出事了。
+    range_ops = {
+        OpType.RECV_ACT: marks.POST_RECV_ACT,
+        OpType.SEND_ACT: marks.POST_SEND_ACT,
+        OpType.RECV_GRAD: marks.POST_RECV_GRAD,
+        OpType.SEND_GRAD: marks.POST_SEND_GRAD,
+    }
     kind = kinds[node.op]
     # 朝 next 的是"发激活"和"收梯度"；朝 prev 的是"收激活"和"发梯度"。
     to_next = kind in (ActionKind.SEND_FORWARD, ActionKind.RECV_BACKWARD)
@@ -242,6 +308,7 @@ def _communication_action(node: Node, stage: int, num_stages: int) -> Action:
         mb=node.mb,
         peer_stage=node.comm_peer_stage,
         comm_pair_id=node.comm_pair_id,
+        nvtx_work_name=marks.pinned_range_name(range_ops[node.op], stage, node.mb),
     )
 
 
