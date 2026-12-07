@@ -117,14 +117,69 @@ class TestMinimalGptCannotBeMeasured(unittest.TestCase):
                 self.assertFalse(passes)
                 self.assertAlmostEqual(0.0, gain, places=12)
 
-    def test_the_comm_share_is_not_the_cost_ratio(self):
-        """把两个「0.78」分开 —— 它们数值相近但是两回事，混用会得出相反的结论。
+    def test_the_comm_share_and_the_cost_ratio_are_different_kinds_of_quantity(self):
+        """**份额**和**比值**是两种不同的量，混用会得出相反的结论。
 
-        `MINIMAL_GPT_COMM_SHARE` 是**通信占 iteration 的份额**（0.78%）；过闸点是
-        `c/(f+b)`（约 0.83）。**一个是百分之零点八，一个是零点八三**，差一百倍。
+        ⚠️ **这条测试的理由改过一次，值得记。** 我原来写的是「两个数都在 0.8 附近、
+        差一百倍，所以别混用」——**那是拿一个巧合当理由**。`gpu` 实测时延之后份额从
+        0.78% 变成 2.0%，**那个数值巧合就没了**，于是按原来的理由看，这条测试像是没用了。
+
+        **真正的理由是量的性质，而性质不会漂**：
+
+        | | 是什么 | 有没有上界 |
+        |---|---|---|
+        | 份额 `MINIMAL_GPT_COMM_SHARE` | 通信占**一个 iteration** 的几分之几 | **必然 ≤ 1**（它是整体的一部分） |
+        | 比值 `c/(f+b)` | 两个**独立代价**之比 | **无上界**——实测慢链路就是 4.20 |
+
+        所以它们**不可能是同一个量**，这一条和当前的数是多少无关。
+
+        这正是 3.17 的那个形状，只是出在**断言的理由**上而不是注释里的数上：
+        **一条断言的理由写成了会漂的巧合，而不是不会漂的性质。**
         """
-        self.assertLess(G.MINIMAL_GPT_COMM_SHARE, 0.01)
-        self.assertGreater(G.ratio_where_gate_opens(2, 16), 0.5)
+        # 性质一：份额必然 <= 1；比值可以 > 1，实测就是。
+        self.assertLessEqual(G.MINIMAL_GPT_COMM_SHARE, 1.0)
+        self.assertGreater(G.MEASURED_SLOW_LINK_RATIO, 1.0)
+
+        # 性质二：同一个配置下，两者是不同的数——所以不能互相替代。
+        self.assertNotAlmostEqual(
+            G.MINIMAL_GPT_COMM_SHARE, G.MEASURED_H20_LINK_RATIO, places=3
+        )
+
+        # 性质三：**代错了闸不会报错，它会照样给一个答案** —— 这才是真正的危险。
+        #
+        # 过闸点（约 0.76–0.83）**落在份额能取的区间 [0, 1] 之内**，所以一个份额喂进去
+        # 看起来完全像一个合法的比值：闸不会拒绝它，只会按它算出一个「过」或「不过」。
+        # 于是替换是**静默的**——代码里没有任何东西会发现，只有命名和这条测试会。
+        flip = G.ratio_where_gate_opens(4, 18)
+        self.assertLess(flip, 1.0, "过闸点落在份额的取值区间内，所以份额是「看起来合法」的")
+        self.assertGreater(flip, 0.0)
+        # 拿一个份额量级的数喂进去：它照样返回一个二元判定，不抛错。
+        gain, passes = G.gate_from_ratio(4, 18, G.MINIMAL_GPT_COMM_SHARE)
+        self.assertIsInstance(passes, bool)
+        self.assertGreaterEqual(gain, 0.0)
+        #
+        # ⚠️ 我第一版这里写的是「把份额代进去会把一个过闸的配置判成不过」，并拿
+        # `ratio = 1.0 − ε` 当例子——**那是错的**：S=4/m=18 的过闸点是 0.763，所以 1.0
+        # 是**过**的。而且就我手上这几组实测而言，替换**并不**翻转判定（最小 GPT 的份额
+        # 0.020 和比值 0.011 都落在覆盖区内、都是不过）。**所以我不去编一个会翻转的例子**，
+        # 改成断言上面那条真正成立的危险：代错了不报错。
+
+    def test_the_share_derived_ratio_agrees_with_the_measured_one(self):
+        """由份额粗估的比值，和 `gpu` 直接实测的比值要对得上 —— 两条独立路径的交叉检查。
+
+        修正份额（0.78% → 2.0%）之后这两条路**才对上**：
+        新份额推出 `0.0102`，直接实测是 `0.011`，差 8%；旧份额推出 `0.0039`，**差 2.7 倍**。
+        所以这个一致性本身就是「修正是对的」的旁证——而它值得钉住，因为
+        **下次份额或带宽再被重测时，这条会先告诉我们两条路是不是又分叉了**。
+        """
+        derived = G.MINIMAL_GPT_COMM_SHARE / (2.0 * (1.0 - G.MINIMAL_GPT_COMM_SHARE))
+        self.assertAlmostEqual(G.MINIMAL_GPT_RATIO_ESTIMATE, derived, places=4)
+        self.assertLess(
+            abs(derived - G.MEASURED_H20_LINK_RATIO) / G.MEASURED_H20_LINK_RATIO,
+            0.20,
+            "由份额推的比值和直接实测的差了 20%% 以上，两条路分叉了——"
+            "先查是份额、带宽还是时延哪一个被重测过",
+        )
 
 
 class TestSlowLinkCanBeMeasured(unittest.TestCase):
