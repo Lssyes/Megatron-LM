@@ -99,6 +99,49 @@ class TestGraphConfigRejects(unittest.TestCase):
             make_config(cost_comm=218.7)
         self.assertIn("cost_comm", str(caught.exception))
 
+    def test_negative_costs_are_rejected(self) -> None:
+        """负耗时没有意义，而且放进式 (11) 会算出比 1 小的 δ，变成静默的错调度。"""
+        for field_name, bad in (
+            ("cost_f", (1.0, -1.0, 1.0, 1.0)),
+            ("cost_b", (2.0, 2.0, 2.0, -0.1)),
+            ("cost_comm", (0.5, -9.0, 0.5)),
+        ):
+            with self.subTest(field=field_name):
+                with self.assertRaises(ValueError) as caught:
+                    make_config(**{field_name: bad})
+                message = str(caught.exception)
+                self.assertIn(field_name, message)
+                self.assertIn("负数", message)
+
+    def test_error_names_the_offending_index(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            make_config(cost_comm=(0.5, -9.0, 0.5))
+        self.assertIn("cost_comm[1]", str(caught.exception))
+
+    def test_nan_and_inf_are_rejected(self) -> None:
+        """NaN 的比较全是假、inf 会让 math.ceil 抛 OverflowError——都要在这里就拦住。"""
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError) as caught:
+                    make_config(cost_comm=(0.5, bad, 0.5))
+                self.assertIn("cost_comm[1]", str(caught.exception))
+
+    def test_non_numbers_are_rejected(self) -> None:
+        for bad in ("1.0", None, (), True):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError) as caught:
+                    make_config(cost_f=(1.0, bad, 1.0, 1.0))
+                self.assertIn("cost_f[1]", str(caught.exception))
+
+    def test_zero_costs_are_allowed(self) -> None:
+        """`cost_comm` 全 0 是合法的（链路快到可忽略），H-1F1B 在那种输入下退化成 1f1b。"""
+        config = make_config(cost_comm=(0.0, 0.0, 0.0))
+        self.assertEqual(config.cost_comm, (0.0, 0.0, 0.0))
+
+    def test_integers_are_allowed(self) -> None:
+        config = make_config(cost_f=(1, 2, 3, 4))
+        self.assertEqual(config.cost_f, (1, 2, 3, 4))
+
     def test_lists_are_rejected(self) -> None:
         """必须是元组：列表不可哈希，会让 GraphConfig 失去可哈希这条性质。"""
         for name in ("cost_f", "cost_b", "cost_comm"):

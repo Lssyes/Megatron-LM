@@ -16,7 +16,7 @@
 """
 
 from .expander import expand_launch_counts, validate_launch_counts
-from .graph import GraphConfig, Node, NodeKey, OpType, Plan
+from .graph import COST_FIELD_NAMES, GraphConfig, Node, NodeKey, OpType, Plan
 from .options import SchedulerOptions
 from .plan_io import plan_from_jsonl, plan_to_jsonl, read_plan, write_plan
 from .registry import (
@@ -25,6 +25,7 @@ from .registry import (
     Scheduler,
     build_options,
     build_plan,
+    get_cost_fields,
     get_options_cls,
     get_scheduler,
     register,
@@ -34,6 +35,7 @@ from .registry import (
 from . import schedulers  # noqa: E402  # isort: skip
 
 __all__ = [
+    "COST_FIELD_NAMES",
     "GraphConfig",
     "Node",
     "NodeKey",
@@ -46,6 +48,7 @@ __all__ = [
     "build_options",
     "build_plan",
     "expand_launch_counts",
+    "get_cost_fields",
     "get_options_cls",
     "get_scheduler",
     "plan_from_jsonl",

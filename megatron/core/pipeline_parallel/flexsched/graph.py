@@ -26,7 +26,14 @@
 from __future__ import annotations
 
 import enum
+import math
 from dataclasses import dataclass
+
+#: `GraphConfig` 里哪几个字段是"代价"。调度器声明自己消费哪些代价字段时只能从这里挑
+#: （见 `registry.register` 和 `docs/接口.md` 第 17 节）。
+#: 单独列成常量，是因为读计划文件的那一层要据此判断 `costs` 那一节该不该出现，而
+#: 它不该去 `GraphConfig` 里自己猜哪些字段算代价。
+COST_FIELD_NAMES = ("cost_f", "cost_b", "cost_comm")
 
 
 class OpType(enum.Enum):
@@ -179,6 +186,23 @@ class Plan:
 
     ``produced_by`` 原样记下生成它的调度器名字加参数（例如
     ``"h1f1b(cost_comm=(218.7,))"``），只为复现和对账，不参与任何判断。
+
+    ``max_in_flight_activations``：**这份计划自己声明的在飞激活数上限**（技术方案 12.4）。
+    非阻塞之后新的约束是显存而不是死锁——δ 越大在飞的激活越多——所以手写计划可以声明一个
+    上限，超了就报错。
+
+    **``None`` 的意思是"这份计划不声明上限"，不是"关掉检查"。** 两者差别很大，别混：
+
+    * 峰值**照算、照报告**（`passes.in_flight_activation_peaks(plan)` 随时可取），只是
+      **不拦**；
+    * **没有任何开关能把这项检查关掉。** 决策表 4.7 的教训就是"一个默认关掉的检查器等于
+      没有"，而"把上限设成 ``None`` 就不查了"正是这条最容易被钻的地方——想让一份超限的计划
+      过关，**只能去改计划或者改上限的声明**，不能把检查本身弄没。
+
+    为什么上限是**字段**而不是 pass 的参数：它是**这份计划自己的属性**（手写计划声明"我最多
+    让多少个激活同时在飞"），不是调用方临时传的选项。放字段上，`run_passes(plan, config)` 的
+    签名一个字都不用动，计划文件里写的值也就能一路传到检查那里；做成参数的话，调用链上**没
+    有谁供得上这个值**，那就是个空壳（决策表 1.6）。
     """
 
     num_stages: int
@@ -186,6 +210,9 @@ class Plan:
     num_layer_groups: int
     produced_by: str
     stages: list[list[Node]]
+    # 写成 `int | None` 而不是 `Optional[int]`：同一个类型，而本文件（以及 `Node` 的六个
+    # pass 字段）一律用这种写法；`from __future__ import annotations` 让它在 3.9 上也合法。
+    max_in_flight_activations: int | None = None
 
 
 @dataclass(frozen=True)
@@ -216,7 +243,7 @@ class GraphConfig:
     num_layer_groups: int
 
     def __post_init__(self) -> None:
-        """校验规模和三个长度。不对就抛 ``ValueError``，**不补默认值**。"""
+        """校验规模、三个长度，以及每一项的取值。不对就抛 ``ValueError``，**不补默认值**。"""
         if self.num_stages < 1:
             raise ValueError(f"num_stages 至少是 1，拿到 {self.num_stages}")
         if self.num_microbatches < 1:
@@ -233,3 +260,33 @@ class GraphConfig:
                 )
             if len(value) != want:
                 raise ValueError(f"{name} 的长度必须是 {want}，拿到 {len(value)}")
+            _check_costs_are_usable(name, value)
+
+
+def _check_costs_are_usable(name: str, values: tuple) -> None:
+    """代价的每一项都必须是**非负的有限实数**。
+
+    为什么在这里拦，而不是让每个调度器自己查：H-1F1B 的 `δ_i = 1 + ⌈2·c_i/(f+b)⌉` 要除以
+    `f + b`，所以"代价能不能用"是**所有看代价的调度器共同的前提**，不是某一个调度器的私事。
+    放在这里，每个调度器就不用各写一遍，也不会有人漏写。
+
+    逐项拦住三种：
+
+    * **负数**：代价是耗时，负耗时没有意义；放进式 (11) 会算出比 1 小的 δ，再被 `max` 之类
+      掩盖掉，变成静默的错调度。
+    * ``NaN``：任何比较都是假，`⌈⌉` 会炸或者给出垃圾，而且会一路传染。
+    * ``inf``：`2·inf/(f+b)` 还是 `inf`，`math.ceil(inf)` 直接抛 ``OverflowError``——报错
+      信息里看不出是哪个字段的哪一项。
+
+    不拦"全 0"：`cost_comm` 全 0 是合法的（链路快到可忽略），H-1F1B 在那种输入下退化成
+    `1f1b`。只有**分母** `f + b` 不能为 0，那是用到它的调度器自己的前提，由它自己查。
+    """
+    for index, value in enumerate(values):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"{name}[{index}] 必须是数，拿到 {value!r}（{type(value).__name__}）"
+            )
+        if not math.isfinite(value):
+            raise ValueError(f"{name}[{index}] 必须是有限的数，拿到 {value!r}")
+        if value < 0:
+            raise ValueError(f"{name}[{index}] 不能是负数（代价是耗时），拿到 {value!r}")

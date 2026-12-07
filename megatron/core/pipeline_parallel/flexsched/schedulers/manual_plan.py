@@ -57,6 +57,9 @@ class ManualPlan:
 
     name = "manual_plan"
     options_cls = ManualPlanOptions
+    #: 整份计划直接来自 options，不看任何代价。
+    #: 这一行是 cost_fields 这处声明落地时（卡 004）补的，口径见 docs/接口.md 第 17 节。
+    cost_fields = ()
 
     def create_schedule(self, config: GraphConfig, options: ManualPlanOptions) -> Plan:
         """自检三个计数，然后原样交出 `options.plan`。不做任何 IO。"""

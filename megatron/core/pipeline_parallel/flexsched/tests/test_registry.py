@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from flexsched import registry
 from flexsched.graph import GraphConfig, Node, OpType, Plan
 from flexsched.options import SchedulerOptions
-from flexsched.registry import SCHEDULERS, build_plan, get_scheduler, register
+from flexsched.registry import (
+    SCHEDULERS,
+    build_plan,
+    get_cost_fields,
+    get_scheduler,
+    register,
+)
 
 
 @dataclass(frozen=True)
@@ -34,6 +40,7 @@ class FakeLaunchScheduler:
 
     name = "fake_launch"
     options_cls = FakeOptions
+    cost_fields = ()
 
     def launch_counts(self, config: GraphConfig, options) -> tuple[int, ...]:
         return tuple(min(config.num_stages - r, config.num_microbatches)
@@ -45,6 +52,7 @@ class FakePlanScheduler:
 
     name = "fake_plan"
     options_cls = FakeOptions
+    cost_fields = ()
 
     def create_schedule(self, config: GraphConfig, options) -> Plan:
         return Plan(
@@ -59,6 +67,7 @@ class FakePlanScheduler:
 class FakeBothScheduler:
     name = "fake_both"
     options_cls = FakeOptions
+    cost_fields = ()
 
     def launch_counts(self, config, options):  # pragma: no cover - 只为触发报错
         return ()
@@ -70,6 +79,7 @@ class FakeBothScheduler:
 class FakeNeitherScheduler:
     name = "fake_neither"
     options_cls = FakeOptions
+    cost_fields = ()
 
 
 class RegistryTestCase(unittest.TestCase):
@@ -156,6 +166,105 @@ class TestBuildPlan(RegistryTestCase):
     def test_unknown_name_raises(self) -> None:
         with self.assertRaises(KeyError):
             build_plan("no_such_scheduler", make_config(), options=None)
+
+
+class TestCostFields(RegistryTestCase):
+    """每个调度器都要声明它从 `GraphConfig` 里用到哪些代价字段。"""
+
+    def test_one_f_one_b_declares_none(self) -> None:
+        self.assertEqual(get_cost_fields("1f1b"), ())
+
+    def test_every_registered_scheduler_declares_it(self) -> None:
+        for name in SCHEDULERS:
+            with self.subTest(name=name):
+                self.assertIsInstance(get_cost_fields(name), tuple)
+
+    def test_unknown_name(self) -> None:
+        with self.assertRaises(KeyError):
+            get_cost_fields("no_such_scheduler")
+
+    def test_a_scheduler_may_declare_cost_fields(self) -> None:
+        """`h1f1b` 会这么声明：它要逐链路的 cost_comm，外加算分母的 cost_f / cost_b。"""
+
+        class CostUsing:
+            name = "cost_using"
+            options_cls = FakeOptions
+            cost_fields = ("cost_f", "cost_b", "cost_comm")
+
+            def launch_counts(self, config, options):  # pragma: no cover
+                return ()
+
+        register("cost_using", CostUsing())
+        self.assertEqual(get_cost_fields("cost_using"), ("cost_f", "cost_b", "cost_comm"))
+
+    def test_missing_declaration_is_refused(self) -> None:
+        """没有默认值：默默当成"不用"会让用户写的 costs 被静默忽略。"""
+
+        class Undeclared:
+            name = "undeclared"
+            options_cls = FakeOptions
+
+            def launch_counts(self, config, options):  # pragma: no cover
+                return ()
+
+        with self.assertRaises(ValueError) as caught:
+            register("undeclared", Undeclared())
+        self.assertIn("cost_fields", str(caught.exception))
+
+    def test_a_bare_string_is_refused(self) -> None:
+        """`cost_fields = "cost_comm"` 会被按字符拆开，所以必须是元组。"""
+
+        class Stringy:
+            name = "stringy"
+            options_cls = FakeOptions
+            cost_fields = "cost_comm"
+
+            def launch_counts(self, config, options):  # pragma: no cover
+                return ()
+
+        with self.assertRaises(ValueError) as caught:
+            register("stringy", Stringy())
+        message = str(caught.exception)
+        self.assertIn("元组", message)
+        self.assertIn("按字符拆开", message)
+
+    def test_a_list_is_refused(self) -> None:
+        class Listy:
+            name = "listy"
+            options_cls = FakeOptions
+            cost_fields = ["cost_comm"]
+
+            def launch_counts(self, config, options):  # pragma: no cover
+                return ()
+
+        with self.assertRaises(ValueError):
+            register("listy", Listy())
+
+    def test_a_name_that_is_not_a_cost_field_is_refused(self) -> None:
+        for bad in (("num_stages",), ("cost_comm", "nonsense"), ("costs",)):
+            with self.subTest(cost_fields=bad):
+
+                class Wrong:
+                    name = "wrong"
+                    options_cls = FakeOptions
+                    cost_fields = bad
+
+                    def launch_counts(self, config, options):  # pragma: no cover
+                        return ()
+
+                with self.assertRaises(ValueError) as caught:
+                    register("wrong", Wrong())
+                self.assertIn("cost_fields", str(caught.exception))
+
+    def test_cost_field_names_match_graph_config(self) -> None:
+        """可挑的名字必须真的是 `GraphConfig` 的字段，不然声明就指不到东西。"""
+        import dataclasses
+
+        from flexsched.graph import COST_FIELD_NAMES, GraphConfig
+
+        actual = {field.name for field in dataclasses.fields(GraphConfig)}
+        for field_name in COST_FIELD_NAMES:
+            self.assertIn(field_name, actual)
 
 
 class TestNoIfChain(unittest.TestCase):
