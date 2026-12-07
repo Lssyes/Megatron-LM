@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import re
+import tokenize
 import unittest
 
 from flexsched.runtime import marks
@@ -529,7 +531,8 @@ class TheExpectedMagnitudesCarryProvenanceTest(unittest.TestCase):
     而实测单次 post 中位 ~116 µs。
 
     还有一个具体的坑要钉住：**同一提交上两跑的 POST 中位不同**——`-t nvtx,cuda,nccl` 那跑是
-    135.75 µs，其中约 19.8 µs 是 API 跟踪自身的开销；只跟踪 nvtx 那跑是 115.98 µs。
+    135.75 µs，其中约 19.8 µs 是 API 跟踪自身的开销；只跟踪 nvtx 那跑是 115.98 µs
+    （两跑同规模 S=2 m=4 δ=3、4 层，只差 trace 开关——那 19.8 µs 的归因就靠这一点）。
     **算模型要用 116，不是 136**，所以这里断言文档里把这件事说清了。
     """
 
@@ -586,6 +589,46 @@ class TheExpectedMagnitudesCarryProvenanceTest(unittest.TestCase):
         self.assertIn("四跑不成立", table)
         self.assertIn("机制未量", table)
 
+    def test_cross_run_absolute_comparison_carries_its_unexplained_part(self) -> None:
+        """⚠️ **能摆出来的最严格的对照也不干净**：同 op、**同 stage**、trace 开关也相同
+        （两跑都只 nvtx），跨跑仍差约 **14%**，而且**四个里三个在同一 stage 上都掉了 11–14%**
+        ——stage 构成解释不了它。
+
+        **没有这一行，下一个人会拿两跑的绝对值去算差，而那个差里有一部分不是他要的信号。**
+        它同时是"该发布跑内跨度、不发布跨跑逐 op 数"的**定量**理由：跑内跨度是**跑内**
+        统计量，**免疫**这个位移。机制未量（层数从 4 变 3，还是机器负载），所以不许替它编。
+        """
+        table = self.source.split("## 二、")[0]
+        for mark in ("14%", "同 stage", "−14.3%", "11–14%", "免疫", "机制同样未量"):
+            with self.subTest(mark=mark):
+                self.assertIn(mark, table)
+
+    def test_the_sliding_denominator_is_named_as_a_trap(self) -> None:
+        """⚠️ **"相对该跑合并中位"这个取法本线上用过两次，两次都把人带偏。**
+
+        **拿一个随配置变化的统计量去归一化，会制造不存在的方差**：合并中位四跑从 137.9 滑到
+        110.0 µs，于是 ``SEND_ACT`` **绝对值只动 +3.1%**（114.46 → 118.03）却显示成
+        −1.3% → +7.3%，看着像符号翻转，**翻的是分母**。两边都因此把这个 op 记成"不可复现"。
+
+        所以这里断言那个陷阱**被点名**了，而不是只把结论换掉——换了结论不换取法，
+        下一个人会再用一次。
+        """
+        table = self.source.split("## 二、")[0]
+        for mark in ("137.9", "110.0", "+3.1%", "翻的是分母", "制造出不存在的方差"):
+            with self.subTest(mark=mark):
+                self.assertIn(mark, table)
+
+    def test_provenance_also_names_the_trace_switch_and_the_layers(self) -> None:
+        """⚠️ **光有规模不够**：那 14% 的位移连 trace 开关都控住了，所以口径里两样都要。
+
+        层数也进了出处，因为它是那 14% 的**两个候选解释之一**（4 层 S=2 → 3 层 S=3）——
+        出处不写层数，下一个人就答不了"这两跑差的到底是什么"。
+        """
+        table = self.source.split("## 二、")[0]
+        for mark in ("trace 开关", "4 层", "层数"):
+            with self.subTest(mark=mark):
+                self.assertIn(mark, table)
+
     def test_the_measurements_name_their_source(self) -> None:
         for mark in ("卡 019", "2f3986d16", "只跟踪 nvtx"):
             with self.subTest(mark=mark):
@@ -605,6 +648,117 @@ class TheExpectedMagnitudesCarryProvenanceTest(unittest.TestCase):
         for claim in ("0.19", "1.05%", "1.6 pp", "12.6 pp"):
             with self.subTest(claim=claim):
                 self.assertIn(claim, self.source)
+
+
+class EveryCitationOfTheMeasuredPostCarriesScaleAndTraceFlagsTest(unittest.TestCase):
+    """⚠️ **一个实测数的出处不是提交号，是"在什么形状、什么开关下量的"。**
+
+    这条口径是两次实测逼出来的，不是风格偏好：同一个提交**换规模**，``POST_RECV_GRAD``
+    差 **43%**；而**连同 op、同 stage、trace 开关都相同**，跨跑仍差约 **14%**。
+    所以引用 ~116 那个数的地方（出处本身在 ``runtime/marks.py`` 第 1 节），要么自己带上
+    **规模和 trace 开关**，要么**指向**带了的那一处。
+
+    **为什么要机器扫**：上一轮这件事是手扫的，扫出五处只带提交号的引用；手扫下一次还得再来
+    一遍，而且"**只查一种措辞的扫描仍然是窄扫描，哪怕它覆盖了每个文件**"（4.7d）——所以这里
+    查的是**模式集**。
+
+    **只读散文**（docstring、注释、markdown），用 `ast` + `tokenize` 取，不按行 grep：
+    本类自己的正则字面量和下面那些断言串里就有 "115.98"，按行扫会命中自己。
+
+    ⚠️ **匹配前先把空白压成一格、把注释符去掉**：`program.py` 那条引用的"只跟踪 nvtx"正好
+    断在行尾（``只跟踪`` / ``# nvtx``），不压就看不见——**这正是上一轮咬过一次的那个形状**。
+
+    ⚠️ **两个有意的放行，写明白免得被当成漏**：
+    ① **指向出处算合格**——"详见 ``marks.py`` 第 1 节"本身就是一个完整的出处，比抄一遍好；
+    ② **``marks.py`` 自己这一关扫不住**：它整个模块 docstring 是**一块**，而块里到处是指向
+    第 1 节的内部引用，所以它永远被 ① 放行。第 1 节由上面那三条内容断言盯着
+    （``test_the_merged_median_carries_its_scale`` /
+    ``test_provenance_also_names_the_trace_switch_and_the_layers`` /
+    ``test_the_measurements_name_their_source``），切片只取 "## 二、" 之前那一段。
+    """
+
+    CITATION = re.compile(r"115\.98|~116 µs|116 µs|用 116|116 那个数")
+    FLAG = re.compile(r"只跟踪 nvtx|只 nvtx|nvtx,cuda,nccl|nvtx-only|-t nvtx")
+    SCALE = re.compile(r"S=2|S=3|规模")
+    POINTER = re.compile(r"第 1 节|第 1、6 节|TheExpectedMagnitudesCarryProvenance")
+
+    @staticmethod
+    def _prose_blocks(path: pathlib.Path) -> list[str]:
+        """文件里的散文块。markdown 整篇按 ±3 行开窗，Python 只取 docstring 和注释块。"""
+        text = path.read_text(encoding="utf-8")
+        if path.suffix == ".md":
+            lines = text.splitlines()
+            return [
+                "\n".join(lines[max(0, i - 3): i + 4]) for i in range(len(lines))
+            ]
+        blocks: list[str] = []
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                doc = ast.get_docstring(node)
+                if doc:
+                    blocks.append(doc)
+        # 连续的注释行并成一块：program.py 那条引用就是跨行的注释。
+        with path.open("rb") as handle:
+            comments = [
+                (token.start[0], token.string)
+                for token in tokenize.tokenize(handle.readline)
+                if token.type == tokenize.COMMENT
+            ]
+        run: list[str] = []
+        last = None
+        for line, body in comments:
+            if last is not None and line != last + 1:
+                blocks.append("\n".join(run))
+                run = []
+            run.append(body)
+            last = line
+        if run:
+            blocks.append("\n".join(run))
+        return blocks
+
+    def test_no_citation_of_the_measured_post_stands_on_a_commit_id_alone(self) -> None:
+        root = pathlib.Path(marks.__file__).resolve().parent.parent
+        gaps: list[str] = []
+        for path in sorted(root.rglob("*")):
+            if path.suffix not in {".py", ".md"} or not path.is_file():
+                continue
+            for block in self._prose_blocks(path):
+                probe = re.sub(r"\s+", " ", block.replace("#", " "))
+                if not self.CITATION.search(probe):
+                    continue
+                if self.POINTER.search(probe):
+                    continue
+                if self.FLAG.search(probe) and self.SCALE.search(probe):
+                    continue
+                head = block.strip().splitlines()[0][:70]
+                gaps.append(
+                    "{}: flag={} scale={} :: {}".format(
+                        path.relative_to(root),
+                        bool(self.FLAG.search(probe)),
+                        bool(self.SCALE.search(probe)),
+                        head,
+                    )
+                )
+        self.assertEqual([], gaps, "引用 ~116 却不带规模和 trace 开关、也不指向出处：\n" + "\n".join(gaps))
+
+    def test_the_scan_has_teeth(self) -> None:
+        """⚠️ **这条扫描自己要能红。** 上一个门有过"图案排除了表格行、而表格行正是动机"的洞（3.34）。
+
+        所以这里把一块**带全出处**的散文剥掉规模、再剥掉开关，各自确认它会被判成缺口。
+        """
+        good = "单次 post 中位 115.98 µs（只跟踪 nvtx，规模 S=2 / m=4 / δ=3、4 层）"
+        self.assertTrue(self.CITATION.search(good))
+        self.assertTrue(self.FLAG.search(good) and self.SCALE.search(good))
+        without_scale = "单次 post 中位 115.98 µs（只跟踪 nvtx，提交 2f3986d16）"
+        self.assertFalse(self.SCALE.search(without_scale))
+        without_flag = "单次 post 中位 115.98 µs（S=2 / m=4 / δ=3、4 层，提交 2f3986d16）"
+        self.assertFalse(self.FLAG.search(without_flag))
+        self.assertFalse(self.POINTER.search(without_flag))
+        # 跨行断的出处压完空白要认得出来——不认，这个门就有一个和 4.7d 同形的盲点。
+        wrapped = "提交 `2f3986d16`，只跟踪\n    # nvtx，**规模 S=2 / m=4 / δ=3**"
+        self.assertFalse(self.FLAG.search(wrapped))
+        self.assertTrue(self.FLAG.search(re.sub(r"\s+", " ", wrapped.replace("#", " "))))
 
 
 if __name__ == "__main__":
