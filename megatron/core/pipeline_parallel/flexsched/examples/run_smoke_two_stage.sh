@@ -34,41 +34,61 @@ MICRO_BATCH=1
 GLOBAL_BATCH=4
 TRAIN_ITERS=5
 
-# dataloader 的工作进程数。**默认 0，而且这既是修复也是实验的拨杆。**
+# dataloader 的工作进程数。**默认 0。病因已经实测确认，不再是假设。**
 #
-# 背景（`gpu` 2026-12-07 的真机里程碑）：`train/valid/test-data-iterators-setup` 花了
-# **55.4 秒**，而同一阶段 `model-and-optimizer-setup` 只 0.57 秒；那 55 秒里反复出现成对的
-# `MimoModelConfig` + `flash-attn` 提示。
+# 真机实测（`gpu` 2026-12-07）：`train/valid/test-data-iterators-setup`
+# **从 54648 ms 降到 66 ms**（约 650–825 倍），同一阶段 `model-and-optimizer-setup` 只 0.57 秒。
+# 病因就是 dataloader 的工作进程。
 #
-# 查出来的（都是读码读到的，不是猜的）：
+# ## 机制
 #
-# * 那 55 秒**不可能是建数据集**：这个配置一共 5 个 iteration × global batch 4，二十来个样本。
-# * **那两条提示只在模块体被执行时才打**，所以"反复出现"**确实**说明模块被重新执行了，
-#   不是某段代码被反复调用：`MimoModelConfig` 那句在**类体里**
-#   （`megatron/core/models/mimo/config/base_configs.py:37-40`），而 flash-attn 那次探测被
-#   `get_fa_version` 的模块级字典缓存住（`megatron/core/utils.py:452`）。
-# * **工作进程正是在那个计时区间里创建的**：`iter(dataloader)`（`training.py:5989`）。
-#   `num_workers` 默认 **2**、`persistent_workers` 默认 **True**
-#   （`megatron/training/config/dataset_config.py:77,86`），而本脚本原来一个都没设。
-#   train / valid / test 各建一个 loader，所以每个 rank 可能起到 2–6 个工作进程。
-# * 这个检出放在**共享卷**上，而 megatron 是上千个 .py 文件——几个进程同时冷导入它，
-#   55 秒完全说得通。
+# **实测的**：这台机器上多进程启动方式是 **`forkserver`**，而
+# `get_start_method(allow_none=True)` 返回 `None`——**谁都没设过**，是解释器的默认值
+# （megatron 全仓没设过启动方式、也没传 `multiprocessing_context`，grep 零命中）。
+# `gpu` 另外用 canary 证明了**工作进程确实会重新 import**。
 #
-# **还没查清的那一半，明说**：megatron 全仓**没有**设过多进程启动方式、也没传
-# `multiprocessing_context`（grep 零命中），所以用的是 torch 的默认值；Linux 上默认是
-# `fork`，而 **fork 出来的工作进程不会重新 import**。可是 `_worker_init_fn` 又在关闭继承来的
-# `/dev/nvidia` 文件描述符（`data_samplers.py`），那只有 fork 才解释得通。
-# **这两条互相矛盾**，而那个矛盾意味着"重复 import"和"dataloader 工作进程"**可能是两件事**，
-# 把它们当成一件去修会修错方向。
+# **标准库那一半（我自己核的，带行号）**：`forkserver.ForkServer.__init__` 把
+# `_preload_modules` 设成 `['__main__']`（`multiprocessing/forkserver.py:40`）；预载非空时父进程
+# 把 `main_path` 传过去（`:129-134`）；服务进程的 `main()` 于是执行
+# `spawn.import_main_path(main_path)`（`:167-175`）。**所以入口模块会在服务进程里被跑一遍。**
 #
-# 所以这里**既放修复也放实验**：
+# ⚠️ **但那一条单独还不足以解释这 54.6 秒，这里要说清**（我读标准库源码得到的，没实测）：
+# `spawn._fixup_main_from_path` 用 `run_name="__mp_main__"` 跑入口脚本，所以
+# `if __name__ == "__main__":` **不会触发**、本脚本的 `main()` 不被调用——而本脚本的模块体
+# 几乎是空的（只有一句 `sys.path` 插入），重的 import 全在 `main()` 里面。
+# 所以那 54.6 秒**更可能落在每个工作进程反序列化 dataset 的时候**（那些类都在 megatron 模块里，
+# 一碰就得把整条链拉进来）。**两条路径都被 `--num-workers 0` 一刀切掉**，所以结论不依赖分清
+# 它们；真要分清，给 python 加 `-X importtime` 看 stderr 末尾按模块的累计耗时。
+#
+# ⚠️ **没被独立确认的那半，不许写成已核**："Python 3.14 把 Linux 的默认从 `fork` 改成
+# `forkserver`"**只是一个解释**——`DefaultContext.get_start_method` 的源码只显示它返回
+# `self._default_context._name`，没显示那个名字在哪儿被定成 `forkserver`。
+# **上面所有结论都不依赖这半**，所以不去钉它。
+#
+# ## 我原来在这里写错了一条，收回
+#
+# 原文说 `_worker_init_fn` 关闭继承来的 `/dev/nvidia` 文件描述符"只有 fork 才解释得通"，
+# 并把它当成和"重复 import"冲突的另一极。**那个读法是错的**（`gpu` 纠的）：上游那段自己的注释
+# 是 "**Defensively** close GPU device FDs"（`training/datasets/data_samplers.py:23`），而那个函数
+# docstring 第一句是 "Initialize workers **without relying on** parent-process training globals"
+# （`:22`）。**"不依赖父进程全局状态"恰恰是给 spawn / forkserver 写的**，它本来就指向
+# "不要假设继承"。我把一段防御性代码读成了"证明是 fork"。
+#
+# ## 一条更一般的（这是一类问题，不是一个问题）
+#
+# **上游这套代码是按 `fork` 的年代写的，而这台机器上那个前提已经不成立了。**
+# 顺带一个开发机上量到的对照：macOS + Python 3.9.6 上 `get_start_method()` 是 **`spawn`**，
+# `allow_none=True` 同样是 `None`——**两台机器都不是 fork，而且原因还不一样**。
+# 所以凡是上游"靠继承"的假设（继承来的全局状态、已 import 的模块、打开的句柄、CUDA 上下文），
+# **在这些机器上都要重新问一遍**。
+#
+# ## 这个旋钮
 #
 #   NUM_WORKERS=0  （默认）5 个 iteration 的 mock 数据烟测本来就不需要工作进程；
-#   NUM_WORKERS=2  复现旧行为。
+#   NUM_WORKERS=2  复现旧行为（上面那个 54648 ms 就是这一档量的）。
 #
-# **两者各跑一次就能把"修好了"和"原因是这个"分开**（这两个问题不能用一个答案糊过去）。
-# 想直接看是不是 import 的开销，在 LAUNCH 里给 python 加 `-X importtime`，stderr 末尾会按模块
-# 给出累计耗时；想分清"新进程"还是"同进程里重新执行"，在日志里打 PID 看它变不变。
+# 留着 `=2` 这一档的理由：**"修好了吗"和"病因是这个吗"是两个问题，不能用一个答案糊过去。**
+# 只跑 `=0` 的话，我们会有一个修好了的系统和一个没被证实的病因。
 NUM_WORKERS="${NUM_WORKERS:-0}"
 
 # 小到几秒就能跑完，但层数要能被两段分开。
