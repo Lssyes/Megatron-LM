@@ -172,14 +172,13 @@ class TestWhereTheGateOpens(unittest.TestCase):
             with self.subTest(S=num_stages, M=num_microbatches):
                 self.assertEqual(sorted(gains), gains)
 
-    def test_the_gate_never_recloses_once_it_has_opened(self):
-        """**这才是这道闸要的那条不变量**：闸一旦打开，更慢的链路不会让它重新关上。
+    def test_with_enough_microbatches_the_gate_stays_open(self):
+        """`m` 足够大时，闸一旦打开就不会重新关上 —— 于是下沿是一个真正的分界。
 
-        为什么这条比「增益单调」重要：`gpu` 要的是「我的链路至少这么慢就测得出，再慢也
-        测得出」。增益在大 `ratio` 上有没有那 0.57 个百分点的回落无关紧要，**闸会不会回关
-        才要紧**——它要是会回关，那个翻转点就不是一个分界，而是一个区间的下沿。
+        ⚠️ **我把这条写成过「对所有 (S, m) 都成立」，那是错的**，见下一条测试。
+        它只在 `m` 比 δ=3 的下限宽裕时成立（这里用 `+8`）。**范围写在条件里，不写在注释里。**
         """
-        ratios = (0.5, 0.6, 0.8, 0.9, 1.0, 1.5, 2.0, 4.6, 8.0, 16.0, 32.0, 64.0)
+        ratios = (0.5, 0.6, 0.8, 0.9, 1.0, 1.5, 2.0, 4.6, 8.0, 16.0, 24.0)
         for num_stages, num_microbatches in _sizes():
             opened = False
             reclosed = []
@@ -191,7 +190,47 @@ class TestWhereTheGateOpens(unittest.TestCase):
                     reclosed.append(ratio)
             with self.subTest(S=num_stages, M=num_microbatches):
                 self.assertTrue(opened, "整个区间都没过闸，那这条测试什么都没验")
-                self.assertEqual([], reclosed, "闸开之后又关了，翻转点就不是一个分界")
+                self.assertEqual([], reclosed)
+
+    def test_with_few_microbatches_the_gate_opens_in_a_band(self):
+        """`m` 紧的时候闸**开在一个带里**，更慢的链路会让它重新关上。
+
+        这一条是上一条的配对，而且是按 3.10 把夹具挪到**缺陷看得见**的那个取值上：
+        `S=4, m=11`（δ=3 的下限是 10，只宽裕 1）实测
+
+            ratio 1.0 → 16.7%（过）   …   ratio 6.0 → 14.9%（不过）
+
+        **机制**：`m` 小的时候 `c` 一大，makespan 就被那条串起来的传输链主导，而那条链对
+        δ=2 和 δ=3 差不多，相对优势被冲淡。`m` 大了有稳态可藏，曲线就平了。
+
+        **为什么这条必须存在**：没有它，`measurable_ratio_window` 可以退回成「看 `hi` 过不过
+        再二分」那种预设单调的实现，而那种实现对这种格会报**假的「测不出」**——那比报错的
+        数更坏，它会让 `gpu` 放弃一个其实可测的配置。
+        """
+        window = G.measurable_ratio_window(4, 11)
+        self.assertIsNotNone(window, "S=4 m=11 应当在一个带里过闸，不该报『测不出』")
+        lo, top, contiguous = window
+        self.assertGreater(lo, G.EAGER_COVERAGE_RATIO)
+        self.assertLess(top, G.SCAN_HI, "上沿应当在扫描上界之内——说明它真的关回去了")
+        self.assertTrue(contiguous, "这一格的过闸区间应当是连着的一段")
+        # 带内过、带外不过
+        self.assertTrue(G.gate_from_ratio(4, 11, (lo + top) / 2.0)[1])
+        self.assertFalse(G.gate_from_ratio(4, 11, top + 2.0)[1])
+
+    def test_some_configurations_are_unmeasurable_at_any_ratio(self):
+        """还有第三种格：**任何链路速度下都测不出**。
+
+        `S=2, m=5` 和 `S=3, m=8` 实测增益始终不到 15%（峰值分别约 11.1% / 12.5%）。
+        所以「测得出 / 测不出」不是由 ratio 单独决定的，`(S, m)` 先决定了**有没有**窗口。
+
+        三种格合起来才是完整的图景，少一种就会给 `gpu` 错的建议：
+        窗口是半条线（`m` 宽裕）/ 窗口是一个带（`m` 紧）/ 根本没有窗口。
+        """
+        for num_stages, num_microbatches in ((2, 5), (3, 8)):
+            with self.subTest(S=num_stages, M=num_microbatches):
+                self.assertIsNone(
+                    G.measurable_ratio_window(num_stages, num_microbatches)
+                )
 
     def test_the_gain_flattens_instead_of_growing_without_bound(self):
         """增益有上界，而且在大 `ratio` 上基本走平。
