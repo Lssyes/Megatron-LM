@@ -26,8 +26,18 @@ import unittest
 import plan_fixtures as fx
 from flexsched import comm_flush
 from flexsched.graph import GraphConfig, OpType
-from flexsched.passes import add_peer_stage, add_time, insert_comm_nodes, pre_validate
-from flexsched.passes.errors import DependencyCycleError, PlanValidationError
+from flexsched.passes import (
+    add_peer_stage,
+    add_time,
+    insert_comm_nodes,
+    pre_validate,
+    run_passes,
+)
+from flexsched.passes.errors import (
+    DependencyCycleError,
+    PlanValidationError,
+    StallKind,
+)
 
 SHAPES = [(s, m) for s in (1, 2, 4) for m in (1, 2, 8)]
 
@@ -334,6 +344,95 @@ class NonBlockingPostTest(unittest.TestCase):
                 continue
             if line.strip().startswith("stage "):
                 self.assertIn("op=F" if "op=F" in line else "op=BW", line)
+
+
+class StallKindTest(unittest.TestCase):
+    """扫不动的**分类**是接口契约（决策表 4.21），措辞不是（4.14）。
+
+    这里一次把三支都造出来，然后：
+
+    * 断言 `kind` 是对的那一支（**裁判断言的就是这个字段**）；
+    * 断言 `kind` 和**措辞**一致 —— 字段说是死锁，那句话就得在；说不是，那句话就不许在。
+      **这条只有我能写**（我两边都看得见），而它正是把契约和措辞钉在一起的那颗钉子。
+
+    来由：卡 005 里我写过一个 bug —— "找到任意一个环就报"，于是在同时存在两个环的局面上
+    **把真死锁说成了普通依赖环**，而我当时那套测试是绿的。裁判按条文独立写抓不住它（措辞
+    是它的禁区），所以分类升成了字段。
+    """
+
+    #: 消费者在等数据那一支的那句话。**只有本文件知道它**，文档里没有（4.14）。
+    DEADLOCK_SENTENCE = "这份计划会死锁"
+
+    def _three_branches(self):
+        """三支各造一个，返回 `(名字, 期望的 kind, 抛出来的异常)`。"""
+        cases = []
+
+        # ① 死锁：环上有通信边 —— 跑完 insert_comm_nodes 再算时间。
+        plan = fx.cycle_plan()
+        with self.assertRaises(DependencyCycleError) as caught:
+            run_passes(plan, fx.config_for(plan))
+        cases.append(("死锁", StallKind.COMMUNICATION_DEADLOCK, caught.exception))
+
+        # ② 纯依赖环：同一份计划，只有计算节点（不插收发），环上就没有通信边了。
+        plan = fx.cycle_plan()
+        with self.assertRaises(DependencyCycleError) as caught:
+            add_time(plan, fx.config_for(plan))
+        cases.append(("纯依赖环", StallKind.DEPENDENCY_CYCLE, caught.exception))
+
+        # ③ 不可达：前驱压根不在计划里，所以找不出环。
+        plan = fx.one_f_one_b_plan(2, 1)
+        plan.stages[0].clear()
+        with self.assertRaises(DependencyCycleError) as caught:
+            add_time(plan, fx.config_for(plan))
+        cases.append(("不可达", StallKind.UNREACHABLE, caught.exception))
+
+        return cases
+
+    def test_each_branch_reports_its_kind(self):
+        for name, expected, error in self._three_branches():
+            with self.subTest(branch=name):
+                self.assertIs(error.kind, expected)
+                self.assertIsInstance(error.kind, StallKind)
+
+    def test_the_kind_and_the_wording_agree(self):
+        """**那颗钉子**：字段和措辞必须指同一支，两个方向都查。"""
+        seen = set()
+        for name, expected, error in self._three_branches():
+            message = str(error)
+            says_deadlock = self.DEADLOCK_SENTENCE in message
+            with self.subTest(branch=name):
+                # 字段 → 措辞
+                if error.kind is StallKind.COMMUNICATION_DEADLOCK:
+                    self.assertTrue(
+                        says_deadlock,
+                        "kind 说是死锁，消息里却没有那句话 —— 人会以为只是个依赖环",
+                    )
+                else:
+                    self.assertFalse(
+                        says_deadlock,
+                        "kind 说不是死锁，消息里却说了那句话 —— 会把人引到错的方向",
+                    )
+                # 措辞 → 字段（反方向，防止"哪都说死锁"也能过）
+                if says_deadlock:
+                    self.assertIs(error.kind, StallKind.COMMUNICATION_DEADLOCK)
+            seen.add(error.kind)
+        # 三支都真的被造出来了，不是其中一支重复了三遍。
+        self.assertEqual(seen, set(StallKind))
+
+    def test_the_kind_is_required_so_it_cannot_be_forgotten(self):
+        # 必传、没有默认值：实现没法"忘了分类"，只能显式决定（4.21 的用意）。
+        with self.assertRaises(TypeError):
+            DependencyCycleError("没给分类")
+        error = DependencyCycleError("给了分类", StallKind.UNREACHABLE)
+        self.assertIs(error.kind, StallKind.UNREACHABLE)
+        self.assertEqual(str(error), "给了分类")
+
+    def test_the_enum_has_exactly_three_values(self):
+        # 契约里是三支；加第四支要先改接口文档第 9.2.1a 节。
+        self.assertEqual(
+            [kind.name for kind in StallKind],
+            ["COMMUNICATION_DEADLOCK", "DEPENDENCY_CYCLE", "UNREACHABLE"],
+        )
 
 
 class AddTimeNegativeTest(unittest.TestCase):

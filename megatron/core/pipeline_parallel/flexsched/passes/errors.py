@@ -28,6 +28,8 @@
 
 from __future__ import annotations
 
+import enum
+
 from ..graph import Node, NodeKey
 
 
@@ -42,8 +44,50 @@ class MissingDependencyError(PlanValidationError):
     """
 
 
+class StallKind(enum.Enum):
+    """`add_time` 扫不动时，**是哪一支**。三个值，一个都不多。
+
+    **这是接口契约**（决策表 4.21）：分类是结构化字段，裁判断言**它**；而具体的报错
+    措辞是给人看的，仍然是裁判的禁区（4.14）。判定条件和枚举值写在
+    `docs/接口.md` 第 9.2.1 节，**措辞不写进文档** —— 写进去就等于绕过 4.14。
+
+    和 `OpType` 一样，**枚举的名字才是契约**，序号不是（所以这里用 `enum.auto()`：
+    将来增删值不会悄悄改掉别人断言的那个数）。
+
+    ====================================  ==================================
+    值                                    什么时候是它
+    ====================================  ==================================
+    ``COMMUNICATION_DEADLOCK``            互等的环上**至少有一条通信边**
+    ``DEPENDENCY_CYCLE``                  互等的环上**只有计算节点**
+    ``UNREACHABLE``                       **压根找不出互等的环**（例如前驱不在计划里）
+    ====================================  ==================================
+
+    为什么要有这个字段，而不是让裁判去匹配措辞：卡 005 里我自己写过一个 bug ——
+    "找到任意一个环就报"，于是在同时存在两个环（一个纯依赖、一个经过通信边）的局面上
+    报了前者，**把真死锁说成了普通依赖环**；而我当时那套测试是**绿**的。裁判按条文
+    独立写时抓不住它（措辞是禁区），所以分类必须升成契约。
+    做成字段还有一个好处：**它逼着实现显式决定属于哪一支**，而不是靠"恰好先找到哪个环"
+    隐式决定 —— 那正是那个 bug 本身。
+    """
+
+    COMMUNICATION_DEADLOCK = enum.auto()
+    DEPENDENCY_CYCLE = enum.auto()
+    UNREACHABLE = enum.auto()
+
+
 class DependencyCycleError(RuntimeError):
-    """`add_time` 的离散事件模拟扫不动了：依赖有环，或者有节点不可达。"""
+    """`add_time` 的离散事件模拟扫不动了：依赖有环，或者有节点不可达。
+
+    带一个结构化字段 `kind`（`StallKind`），标明是三支里的哪一支。**`kind` 是必传的**，
+    不给默认值：这样实现没法"忘了分类"，只能显式决定（决策表 4.21）。
+
+    消息怎么说是另一回事（给人看的，见 `timing.py`）；**两者必须一致**，有一条测试把
+    字段和措辞钉在一起。
+    """
+
+    def __init__(self, message: str, kind: StallKind):
+        super().__init__(message)
+        self.kind = kind
 
 
 def locate(stage: int, index: int, node: Node) -> str:

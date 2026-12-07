@@ -98,7 +98,13 @@ PR 8 的真实时间线要和它并排比。
 from __future__ import annotations
 
 from ..graph import GraphConfig, OpType, Plan
-from .errors import DependencyCycleError, PlanValidationError, fmt_key, locate
+from .errors import (
+    DependencyCycleError,
+    PlanValidationError,
+    StallKind,
+    fmt_key,
+    locate,
+)
 
 #: 一个接收节点的消费者是哪种 op（决策表 4.8：接收的 `layer_group` 就是消费者的）。
 _CONSUMER_OP = {OpType.RECV_ACT: OpType.F, OpType.RECV_GRAD: OpType.BW}
@@ -293,8 +299,15 @@ def _stall_error(plan: Plan, cursors, scheduled, recv_for, peer_at):
     """扫不动时抛的那个异常，**消息要说人话**。
 
     类型只有 `DependencyCycleError` 一个（原来那个 `CommDeadlockError` 删了：非阻塞之后
-    通信死锁退化成依赖环，一个永不被抛出的异常类是陷阱）。但**环的拓扑是机器的说法，
-    死锁是人的说法**：手写流水线调度方案的人撞上的就是死锁。所以：
+    通信死锁退化成依赖环，一个永不被抛出的异常类是陷阱）。**分类放在异常的 `kind` 字段
+    上**（`StallKind`，三个值），那是接口契约、裁判断言它；**措辞是给人看的**，不是把手
+    （决策表 4.21 + 4.14）。
+
+    代码里这两件事的顺序是定死的：**先显式定 `kind`，再由 `kind` 决定措辞。** 反过来
+    （先凑措辞、分类事后附会）正是卡 005 那个 bug 的形状。
+
+    措辞这一侧的要求一条不减 —— **环的拓扑是机器的说法，死锁是人的说法**：手写流水线
+    调度方案的人撞上的就是死锁。所以：
 
     > **只要互等的环上有至少一条通信边，消息就明说"这份计划会死锁"**，并指出环上那条
     > 通信边 —— 哪个 `comm_pair_id`、两端分别是谁。
@@ -331,8 +344,17 @@ def _stall_error(plan: Plan, cursors, scheduled, recv_for, peer_at):
     comm_edges = [edge for edge in cycle if edge["kind"] == "comm"]
     stuck = sum(len(nodes) - cursors[s] for s, nodes in enumerate(plan.stages))
 
-    lines = []
+    # ① 先**显式**定分类（决策表 4.21 的结构化字段），② 再由分类决定措辞。
+    # 顺序不许反：卡 005 那个 bug 就是"措辞由恰好先找到哪个环决定"，分类是事后附会的。
     if comm_edges:
+        kind = StallKind.COMMUNICATION_DEADLOCK
+    elif cycle:
+        kind = StallKind.DEPENDENCY_CYCLE
+    else:
+        kind = StallKind.UNREACHABLE
+
+    lines = []
+    if kind is StallKind.COMMUNICATION_DEADLOCK:
         lines.append(
             f"add_time 扫不动了：还有 {stuck} 个节点排不上。"
             f"**这份计划会死锁**：有一组 stage 在互等，而且这个环上有通信边 —— "
@@ -342,7 +364,7 @@ def _stall_error(plan: Plan, cursors, scheduled, recv_for, peer_at):
         lines.append("环上的通信边：")
         for edge in comm_edges:
             lines.append(f"  {edge['edge_text']}")
-    elif cycle:
+    elif kind is StallKind.DEPENDENCY_CYCLE:
         lines.append(
             f"add_time 扫不动了：还有 {stuck} 个节点排不上，说明**依赖有环**"
             f"（环上没有通信边，纯粹是计算节点之间互等）。"
@@ -361,7 +383,7 @@ def _stall_error(plan: Plan, cursors, scheduled, recv_for, peer_at):
         "各 stage 卡住的位置："
     )
     lines.extend(details)
-    return DependencyCycleError("\n".join(lines))
+    return DependencyCycleError("\n".join(lines), kind)
 
 
 def _unmet_bounds(plan, stage, index, node, scheduled, recv_for, peer_at, position_of):
