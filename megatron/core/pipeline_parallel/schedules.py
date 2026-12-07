@@ -176,6 +176,9 @@ def get_forward_backward_func(
             multi-module (cross-grid) collection is passed, select the bridge schedule.
 
     """
+    from .flexsched.runtime import dispatch as _flexsched_dispatch
+    if _flexsched_dispatch.is_active():
+        return _flexsched_dispatch.active_schedule()
     if isinstance(schedule_pg_collection, MultiModuleProcessGroupCollection):
         return forward_backward_pipelining_without_interleaving
 

@@ -51,6 +51,9 @@ class ManualLaunch:
 
     name = "manual_launch"
     options_cls = ManualLaunchOptions
+    #: 向量直接来自 options，不看任何代价。
+    #: 这一行是 cost_fields 这处声明落地时（卡 004）补的，口径见 docs/接口.md 第 17 节。
+    cost_fields = ()
 
     def launch_counts(
         self, config: GraphConfig, options: ManualLaunchOptions

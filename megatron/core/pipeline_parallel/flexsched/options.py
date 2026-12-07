@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import MISSING, dataclass, fields
 from typing import Any
 
@@ -40,6 +40,32 @@ class SchedulerOptions:
     def field_names(cls) -> tuple[str, ...]:
         """本 options 认的字段名，顺序就是声明顺序。报错和文档都用它。"""
         return tuple(field.name for field in fields(cls))
+
+    def _as_tuple(self, field_name: str) -> None:
+        """在 `__post_init__` 里把一个字段规范化成元组。
+
+        计划文件里写 `launch: [5, 2, 1]`、`link_ms: [218.7]` 来的都是 **list**，而本项目
+        的代价和向量一律用元组（不可变、可哈希）。options 是 `frozen=True`，所以要绕
+        `object.__setattr__` 才改得动——那一句足够微妙，放在基类里写一次，别各写各的。
+
+        用法（在子类的 `__post_init__` 里）::
+
+            def __post_init__(self) -> None:
+                self._as_tuple("launch")
+                # 之后再查元素的类型和取值
+
+        已经是元组就什么都不做。**字符串和 bytes 会被拒**而不是被拆成一个个字符：
+        `tuple("521")` 会悄悄变成 `('5', '2', '1')`，那种错很难查。不可迭代的值也拒，
+        两种都抛 `ValueError` 并带上字段名。
+        """
+        value = getattr(self, field_name)
+        if isinstance(value, tuple):
+            return
+        if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+            raise ValueError(
+                f"{field_name} 要一个列表或元组，拿到 {type(value).__name__}：{value!r}"
+            )
+        object.__setattr__(self, field_name, tuple(value))
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> SchedulerOptions:

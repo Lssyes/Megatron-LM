@@ -136,6 +136,56 @@ class TestFromDict(unittest.TestCase):
         self.assertEqual(len({options, LaunchOptions.from_dict({"launch": (1,)})}), 1)
 
 
+@dataclass(frozen=True)
+class NormalisingOptions(SchedulerOptions):
+    """计划文件里来的是 list，这里规范化成元组——`manual_launch` 和 `h1f1b` 都要这么做。"""
+
+    launch: tuple
+
+    def __post_init__(self) -> None:
+        self._as_tuple("launch")
+        for index, value in enumerate(self.launch):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError(f"launch[{index}] 必须是 int，拿到 {value!r}")
+
+
+class TestAsTuple(unittest.TestCase):
+    def test_list_becomes_a_tuple(self) -> None:
+        got = NormalisingOptions.from_dict({"launch": [5, 2, 1]})
+        self.assertEqual(got.launch, (5, 2, 1))
+        self.assertIsInstance(got.launch, tuple)
+
+    def test_tuple_is_left_alone(self) -> None:
+        self.assertEqual(NormalisingOptions.from_dict({"launch": (5, 2, 1)}).launch, (5, 2, 1))
+
+    def test_result_is_still_hashable(self) -> None:
+        """规范化之后 options 仍然可哈希——这是用元组的理由。"""
+        first = NormalisingOptions.from_dict({"launch": [1]})
+        self.assertEqual(len({first, NormalisingOptions.from_dict({"launch": (1,)})}), 1)
+
+    def test_other_iterables_work(self) -> None:
+        got = NormalisingOptions.from_dict({"launch": range(3, 0, -1)})
+        self.assertEqual(got.launch, (3, 2, 1))
+
+    def test_a_string_is_rejected_not_split(self) -> None:
+        """`tuple("521")` 会悄悄变成 `('5','2','1')`，所以字符串必须拒。"""
+        with self.assertRaises(ValueError) as caught:
+            NormalisingOptions.from_dict({"launch": "521"})
+        self.assertIn("launch", str(caught.exception))
+
+    def test_a_scalar_is_rejected(self) -> None:
+        for bad in (5, None, 3.5):
+            with self.subTest(launch=bad):
+                with self.assertRaises(ValueError) as caught:
+                    NormalisingOptions.from_dict({"launch": bad})
+                self.assertIn("launch", str(caught.exception))
+
+    def test_element_checks_still_run_after_normalising(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            NormalisingOptions.from_dict({"launch": [5, "2", 1]})
+        self.assertIn("launch[1]", str(caught.exception))
+
+
 class TestByName(unittest.TestCase):
     """读计划文件的那一层只有一个名字字符串和一个 dict，这是它要用的两个接口。"""
 
@@ -204,6 +254,7 @@ class TestRegisterValidatesOptionsCls(unittest.TestCase):
         class Stray:
             name = "stray"
             options_cls = Unrelated
+            cost_fields = ()
 
             def launch_counts(self, config, options):  # pragma: no cover
                 return ()
@@ -225,6 +276,7 @@ class TestRegisterValidatesOptionsCls(unittest.TestCase):
         class Forgetful:
             name = "forgetful"
             options_cls = ForgotDecorator
+            cost_fields = ()
 
             def launch_counts(self, config, options):  # pragma: no cover
                 return ()
@@ -245,6 +297,7 @@ class TestRegisterValidatesOptionsCls(unittest.TestCase):
         class Harmless:
             name = "harmless"
             options_cls = EmptyNoDecorator
+            cost_fields = ()
 
             def launch_counts(self, config, options):  # pragma: no cover
                 return ()

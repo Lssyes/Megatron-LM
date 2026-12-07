@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, Type, Union
 
 from .expander import expand_launch_counts
-from .graph import GraphConfig, Plan
+from .graph import COST_FIELD_NAMES, GraphConfig, Plan
 from .options import SchedulerOptions
 
 
@@ -31,6 +31,7 @@ class Scheduler(Protocol):
 
     name: str
     options_cls: Type[SchedulerOptions]
+    cost_fields: tuple[str, ...]
 
     def launch_counts(self, config: GraphConfig, options) -> Sequence[int]:
         """返回长度 `num_stages` 的启动数向量，规则见 `docs/接口.md` 第 13 节。"""
@@ -41,6 +42,7 @@ class PlanScheduler(Protocol):
 
     name: str
     options_cls: Type[SchedulerOptions]
+    cost_fields: tuple[str, ...]
 
     def create_schedule(self, config: GraphConfig, options) -> Plan:
         """返回一份只含计算节点的 `Plan`。"""
@@ -95,7 +97,35 @@ def register(name: str, scheduler: Union[Scheduler, PlanScheduler]) -> None:
             f"但它们对 from_dict 不可见：忘了加 @dataclass(frozen=True)"
         )
 
+    _check_cost_fields(name, scheduler)
     SCHEDULERS[name] = scheduler
+
+
+def _check_cost_fields(name: str, scheduler: Union[Scheduler, PlanScheduler]) -> None:
+    """校验 `cost_fields` 这处声明。
+
+    每个调度器都**必须**声明它从 `GraphConfig` 里实际用到哪些代价字段，不用就写 `()`。
+    没有默认值，是为了逼作者想一下：读计划文件的那一层靠这处声明判断 `costs` 那一节该不该
+    出现，默默当成"不用"会让用户写的 `costs` 被静默忽略。
+    """
+    if not hasattr(scheduler, "cost_fields"):
+        raise ValueError(
+            f"调度器 {name!r} 没有 cost_fields；每个调度器都要声明它用到哪些代价字段，"
+            f"不用任何代价就写 cost_fields = ()"
+        )
+    declared = scheduler.cost_fields
+    if not isinstance(declared, tuple):
+        raise ValueError(
+            f"调度器 {name!r} 的 cost_fields 必须是元组，拿到 "
+            f"{type(declared).__name__}：{declared!r}"
+            + ("（一个字符串会被按字符拆开）" if isinstance(declared, str) else "")
+        )
+    unknown = [field_name for field_name in declared if field_name not in COST_FIELD_NAMES]
+    if unknown:
+        raise ValueError(
+            f"调度器 {name!r} 的 cost_fields 里有不是代价字段的名字：{unknown}；"
+            f"只能从 {list(COST_FIELD_NAMES)} 里挑"
+        )
 
 
 def get_scheduler(name: str) -> Union[Scheduler, PlanScheduler]:
@@ -114,6 +144,23 @@ def get_options_cls(name: str) -> Type[SchedulerOptions]:
     调度器、也不用写 if 链。名字不存在抛 `KeyError`。
     """
     return get_scheduler(name).options_cls
+
+
+def get_cost_fields(name: str) -> tuple[str, ...]:
+    """这个调度器从 `GraphConfig` 里实际用到哪些代价字段；不用任何代价就是空元组。
+
+    读计划文件的那一层靠这个判断 `costs` 那一节该不该出现：
+
+    * 返回**非空** → 这个 kind 要代价，`costs` 必须给，缺了报错。
+    * 返回**空元组** → 这个 kind 不看任何代价，给了 `costs` 就报错，**不要默默忽略**
+      （否则用户以为自己设的参数生效了）。
+
+    为什么这处声明挂在调度器上、而不是加载器里的一张表：加一个新调度器仍然只要"新增一个
+    文件 + 一行注册"（决策表 3.4）。做成表的话每加一个调度器都得回来改加载器。
+
+    名字不存在抛 `KeyError`。
+    """
+    return get_scheduler(name).cost_fields
 
 
 def build_options(name: str, raw: Mapping[str, Any]) -> SchedulerOptions:

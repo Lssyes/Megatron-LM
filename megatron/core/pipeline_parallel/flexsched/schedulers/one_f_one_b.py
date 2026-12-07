@@ -41,6 +41,8 @@ class OneFOneB:
 
     name = "1f1b"
     options_cls = OneFOneBOptions
+    #: 1F1B 的向量只用 num_stages 和 num_microbatches，不看任何代价。
+    cost_fields = ()
 
     def launch_counts(self, config: GraphConfig, options: OneFOneBOptions) -> tuple[int, ...]:
         """``launch[r] = min(S - r, m)``。不读全局状态，同样的输入永远给同样的输出。"""

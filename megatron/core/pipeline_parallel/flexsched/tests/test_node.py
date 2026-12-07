@@ -7,7 +7,7 @@ from __future__ import annotations
 import dataclasses
 import unittest
 
-from flexsched.graph import Node, NodeKey, OpType
+from flexsched.graph import Node, NodeKey, OpType, Plan
 
 #: pass 填的六个字段，默认必须是 None。
 PASS_FILLED_FIELDS = (
@@ -63,6 +63,32 @@ class TestNodeFields(unittest.TestCase):
         left = Node(op=OpType.F, stage=0, mb=0, layer_group=0)
         right = Node(op=OpType.F, stage=0, mb=0, layer_group=0, start_time=1.0)
         self.assertNotEqual(left, right)
+
+
+class TestPlanMaxInFlightActivations(unittest.TestCase):
+    """计划自己声明的在飞激活上限（技术方案 12.4）。
+
+    **`None` 是"不声明上限"，不是"关掉检查"**：峰值照算照报告，只是不拦。所以这两条测的是
+    字段本身，而"超了要报错"是 pass 1 的事，归 `impl-a`。
+    """
+
+    def make_plan(self, **extra):
+        return Plan(
+            num_stages=1,
+            num_microbatches=1,
+            num_layer_groups=1,
+            produced_by="test",
+            stages=[[Node(op=OpType.F, stage=0, mb=0, layer_group=0)]],
+            **extra,
+        )
+
+    def test_defaults_to_none(self) -> None:
+        """不写就是不声明上限——而且**不写也能构造**，不许让它变成必填。"""
+        self.assertIsNone(self.make_plan().max_in_flight_activations)
+
+    def test_a_declared_limit_is_readable(self) -> None:
+        """声明了就读得出来，pass 1 才拿得到它。"""
+        self.assertEqual(self.make_plan(max_in_flight_activations=4).max_in_flight_activations, 4)
 
 
 class TestNodeKey(unittest.TestCase):

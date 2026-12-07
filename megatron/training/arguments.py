@@ -53,6 +53,8 @@ from megatron.training.utils import (
 
 def add_megatron_arguments(parser: argparse.ArgumentParser):
     """"Add Megatron-LM arguments to the given parser."""
+    from megatron.core.pipeline_parallel.flexsched.arguments import add_flexsched_args
+    parser = add_flexsched_args(parser)
 
     # Standard arguments.
     parser = _add_network_size_args(parser)

@@ -84,6 +84,9 @@ class H1F1B:
 
     name = "h1f1b"
     options_cls = H1F1BOptions
+    #: 式 (11) 要逐链路的 c_i（cost_comm），以及算分母 f + b 的 cost_f / cost_b。
+    #: 这一行是 cost_fields 这处声明落地时（卡 004）补的，口径见 docs/接口.md 第 17 节。
+    cost_fields = ("cost_f", "cost_b", "cost_comm")
 
     def launch_counts(self, config: GraphConfig, options: H1F1BOptions) -> tuple[int, ...]:
         """论文式 (11)，从最后一段往前推，最后在 `m` 处截断。

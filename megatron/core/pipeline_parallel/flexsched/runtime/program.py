@@ -1,0 +1,306 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""把一份计划翻译成"这个 stage 应当依次发生哪些动作"，并把调度决策全算完。
+
+**纯 Python，不依赖 torch。** 这是运行时的大脑：薄层拿到 `StageProgram` 之后只是照着
+`actions` 一条条调上游函数，不做任何判断。
+
+一次遍历同时算出四样上游在 1F1B 里硬编码、我们必须自己从计划导出的东西
+（对照 `megatron/core/pipeline_parallel/schedules.py` 基点提交的行号）：
+
+============================  =====================================================
+上游怎么算                     我们怎么算
+============================  =====================================================
+`max_outstanding_backprops`    在飞前向数的峰值（`2365-2367` 是 `num_warmup + 1`）
+= `num_warmup + 1`
+grad sync 在哪一步打开         本 stage **最后一个** ``BW`` 之前（`2522`、`2552`）
+`check_first_val_step` 的      本 stage **第一个** ``F``（`2437`、`2487`）
+`cond`
+反向该用哪个微批的激活         **按微批号取**，不是 FIFO（上游 `2517-2518` 的
+                               `input_tensors.pop(0)` 是 1F1B 专有的）
+============================  =====================================================
+
+还有一条上游没有、我们必须自己摆对的：``deallocate_output_tensor`` 的位置。顺序必须是
+**发出去 → deallocate → 反向**，因为 `config.deallocate_pipeline_outputs=True` 时
+`custom_backward`（`schedules.py:238`）会断言 `output.numel() == 1`。本模块把
+``DEALLOCATE`` 插在该微批的 ``SEND_ACT`` 之后；本 stage 没有 ``SEND_ACT``（末段）时紧跟在
+``F`` 之后——上游在末段也是照样调的（`send_forward` 在末段是空操作）。
+"""
+
+from __future__ import annotations
+
+import enum
+from dataclasses import dataclass
+from typing import Optional
+
+from ..graph import Node, OpType, Plan
+
+
+
+class ActionKind(enum.Enum):
+    """薄层要做的一件事。**和 `OpType` 不是一一对应**：
+
+    * 一个 ``F`` 可能产出 ``FORWARD`` 加一个 ``DEALLOCATE``；
+    * ``ENABLE_GRAD_SYNC`` 在计划里没有对应节点，是从"最后一个 ``BW``"导出的。
+    """
+
+    RECV_FORWARD = enum.auto()
+    SEND_FORWARD = enum.auto()
+    RECV_BACKWARD = enum.auto()
+    SEND_BACKWARD = enum.auto()
+    FORWARD = enum.auto()
+    BACKWARD = enum.auto()
+    DEALLOCATE = enum.auto()
+    ENABLE_GRAD_SYNC = enum.auto()
+
+
+@dataclass(frozen=True)
+class Action:
+    """动作串里的一条。
+
+    `mb` 是微批号；`ENABLE_GRAD_SYNC` 没有微批号，是 ``None``。
+
+    `peer_stage` 只有通信动作有：**对端的 stage**。薄层拿它只为断言和报错，真正的收发方向
+    由 `kind` 决定——上游那四个原语自己知道往 prev 还是 next 走。
+
+    `peer_stage` 会在构造时和 `op` 推出来的方向对一遍（见 `_communication_action`），
+    对不上就报错——运行时按 `op` 决定往哪边发，所以这两者必须一致。
+    """
+
+    kind: ActionKind
+    mb: Optional[int] = None
+    peer_stage: Optional[int] = None
+    comm_pair_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class StageProgram:
+    """一个 stage 要执行的全部东西：动作串，加上薄层需要的几个数。
+
+    `max_outstanding_backprops` 是**在飞前向数的峰值**（前向做完、反向还没做的微批数）。
+    非交错 1F1B 下它等于该 stage 的启动数 `launch[stage]`，也就是上游的
+    `num_warmup_microbatches + 1`，但我们是从计划实际数出来的，所以换任何调度形态都对。
+
+    `first_forward_mb` / `last_backward_mb` 分别是本 stage 第一个 ``F``、最后一个 ``BW``
+    的微批号。薄层拿前者算 `check_first_val_step` 的 `cond`，后者只为自检——grad sync 的
+    位置已经以 ``ENABLE_GRAD_SYNC`` 动作的形式摆在串里了。
+
+    四个 `receives_*` / `sends_*` 说明本 stage 在**这份计划里**到底收不收发不发。首段不收
+    激活、末段不发激活也不收梯度，于是薄层知道该把 `input_tensor` 之类填 ``None``，而不是
+    去缓冲表里找一个根本没存进去的东西。
+    """
+
+    stage: int
+    num_microbatches: int
+    actions: tuple[Action, ...]
+    max_outstanding_backprops: int
+    first_forward_mb: int
+    last_backward_mb: int
+    receives_activations: bool
+    sends_activations: bool
+    receives_gradients: bool
+    sends_gradients: bool
+
+    def checkpoint_activations_microbatch(
+        self, mb: int, num_microbatches_with_partial_activation_checkpoints: Optional[int]
+    ) -> Optional[bool]:
+        """这个微批要不要把所有层的激活都存下来。
+
+        照上游的算法（`schedules.py:2411-2417`、`2466-2472`）：没开那个配置就返回 ``None``
+        （上游用 ``None`` 表示"这一项不管"），开了就按
+        ``mb % max_outstanding_backprops >= 那个数`` 判。
+
+        上游用的计数器是"第几个前向"，我们用微批号——本项目的展开器保证每个 stage 的前向
+        是按微批号递增发的（见 `docs/接口.md` 第 14 节），两者相等。
+        """
+        if num_microbatches_with_partial_activation_checkpoints is None:
+            return None
+        return (
+            mb % self.max_outstanding_backprops
+            >= num_microbatches_with_partial_activation_checkpoints
+        )
+
+
+def build_stage_program(plan: Plan, stage: int) -> StageProgram:
+    """一份计划 + 一个 stage → 这个 stage 的动作串和那几个数。
+
+    只看 ``plan.stages[stage]``，**每个 rank 各自算自己的**，不广播（zero-bubble 那边是
+    单个 rank 算完再 `all_gather_object`，它那么做是为了绕 ILP 求解的不确定性，我们没有
+    ILP）。
+
+    跨卡还是同卡，只看 ``comm_peer_stage`` 是不是等于本 stage，**绝不看 `chunk` 的奇偶**
+    （决策表 4.6）。
+
+    计划不自洽就抛 ``ValueError``，消息里点出是哪个节点——pass 1 本该先拦住这些，这里是
+    第二道，因为运行时拿到坏计划的后果是静默错数据。
+    """
+    if not 0 <= stage < plan.num_stages:
+        raise ValueError(f"stage={stage} 越界，计划里 num_stages={plan.num_stages}")
+
+    nodes = plan.stages[stage]
+    _check_nodes_belong_here(nodes, stage)
+
+    last_backward_index = _last_index(nodes, OpType.BW)
+    sends_by_mb = {node.mb for node in nodes if node.op is OpType.SEND_ACT}
+
+    actions: list[Action] = []
+    in_flight = 0
+    peak_in_flight = 0
+    first_forward_mb: Optional[int] = None
+    last_backward_mb: Optional[int] = None
+
+    # DEALLOCATE 要插在**该微批 BACKWARD 的紧前面**，不是发送的紧后面（12.2，review 实测）。
+    # 发送的紧后面 wait 会把重叠窗口压成 0——那就成了"带额外步骤的阻塞发送"，在慢链路上
+    # 每微批每 stage 白付一次传输时间，而 12.7 第 4 条会把它读成"δ 没用"。
+    # 真正的 deadline 是 BACKWARD：`custom_backward` 断言 `output.numel() == 1`，所以必须
+    # 在它之前 deallocate；而 deallocate 之前必须等到那次 isend（不然是 use-after-free）。
+    # 于是顺序是：发 → …别的活…… → 等 send handle → deallocate → 反向。
+    for index, node in enumerate(nodes):
+        if node.op is OpType.F:
+            if first_forward_mb is None:
+                first_forward_mb = node.mb
+            actions.append(Action(kind=ActionKind.FORWARD, mb=node.mb))
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+        elif node.op is OpType.BW:
+            # 先 deallocate（顺带等到那次 isend），再反向。
+            actions.append(Action(kind=ActionKind.DEALLOCATE, mb=node.mb))
+            if index == last_backward_index:
+                actions.append(Action(kind=ActionKind.ENABLE_GRAD_SYNC))
+            actions.append(Action(kind=ActionKind.BACKWARD, mb=node.mb))
+            last_backward_mb = node.mb
+            in_flight -= 1
+        else:
+            # 12.1a：**逐个 post，不攒批**。所以这里一个通信节点就是一条动作，没有批号。
+            actions.append(_communication_action(node, stage, plan.num_stages))
+
+    if first_forward_mb is None or last_backward_mb is None:
+        raise ValueError(
+            f"stage {stage} 的节点里没有前向或没有反向（前向 {first_forward_mb}、"
+            f"反向 {last_backward_mb}）：第一版每个 stage 都要有"
+        )
+
+    _check_send_precedes_deallocate(actions, stage)
+
+    return StageProgram(
+        stage=stage,
+        num_microbatches=plan.num_microbatches,
+        actions=tuple(actions),
+        max_outstanding_backprops=peak_in_flight,
+        first_forward_mb=first_forward_mb,
+        last_backward_mb=last_backward_mb,
+        receives_activations=_uniform_presence(nodes, OpType.RECV_ACT, plan, stage),
+        sends_activations=_uniform_presence(nodes, OpType.SEND_ACT, plan, stage),
+        receives_gradients=_uniform_presence(nodes, OpType.RECV_GRAD, plan, stage),
+        sends_gradients=_uniform_presence(nodes, OpType.SEND_GRAD, plan, stage),
+    )
+
+
+def _communication_action(node: Node, stage: int, num_stages: int) -> Action:
+    """一个通信节点 → 一条通信动作，并校验它的对端和方向对得上。
+
+    **为什么要在这里断言**（决策表 4.6，`review` 的 P2-7）：收发往哪边走**完全由 `op` 推**
+    （`SEND_ACT` → next、`RECV_ACT` → prev …… 见 `executor`/`transport`）。于是一份把
+    `SEND_ACT` 的 `comm_peer_stage` 填成 `stage-1` 的计划，若只查"不是 None、不等于自己"，
+    仍然会**往 next 发**——数据静默发给错的对端。第一版线性非交错下 pass 3 不会产出这种计划，
+    所以今天没有可复现的输入；但 4.6 要守的就是这条，而守它的断言本来不存在。
+    """
+    if node.comm_peer_stage is None:
+        raise ValueError(
+            f"stage {stage} 的 {node.op.name}(mb={node.mb}) 没填 comm_peer_stage："
+            f"插收发节点那个 pass 该填上它"
+        )
+    if node.comm_peer_stage == stage:
+        raise ValueError(
+            f"stage {stage} 的 {node.op.name}(mb={node.mb}) 的 comm_peer_stage 就是自己："
+            f"同卡交接不该留成通信节点"
+        )
+    kinds = {
+        OpType.RECV_ACT: ActionKind.RECV_FORWARD,
+        OpType.SEND_ACT: ActionKind.SEND_FORWARD,
+        OpType.RECV_GRAD: ActionKind.RECV_BACKWARD,
+        OpType.SEND_GRAD: ActionKind.SEND_BACKWARD,
+    }
+    kind = kinds[node.op]
+    # 朝 next 的是"发激活"和"收梯度"；朝 prev 的是"收激活"和"发梯度"。
+    to_next = kind in (ActionKind.SEND_FORWARD, ActionKind.RECV_BACKWARD)
+    expected = stage + 1 if to_next else stage - 1
+    if node.comm_peer_stage != expected:
+        raise ValueError(
+            f"stage {stage} 的 {node.op.name}(mb={node.mb}) 填的 comm_peer_stage="
+            f"{node.comm_peer_stage}，但按 op 推出来的方向是"
+            f"{'next' if to_next else 'prev'}，对端应当是 {expected}。"
+            f"运行时按 op 决定往哪边发，所以这种计划会把数据静默发给错的对端"
+        )
+    if not 0 <= node.comm_peer_stage < num_stages:
+        raise ValueError(
+            f"stage {stage} 的 {node.op.name}(mb={node.mb}) 的对端 {node.comm_peer_stage} "
+            f"越界（num_stages={num_stages}）"
+        )
+    return Action(
+        kind=kind,
+        mb=node.mb,
+        peer_stage=node.comm_peer_stage,
+        comm_pair_id=node.comm_pair_id,
+    )
+
+
+def _check_nodes_belong_here(nodes, stage: int) -> None:
+    """`plan.stages[i]` 里每个节点的 `stage` 都必须等于 `i`。"""
+    for index, node in enumerate(nodes):
+        if node.stage != stage:
+            raise ValueError(
+                f"plan.stages[{stage}] 的第 {index} 个节点写的是 stage={node.stage}："
+                f"外层下标就是 stage"
+            )
+
+
+def _last_index(nodes, op: OpType) -> int:
+    """最后一个该 op 的下标；没有就返回 -1。"""
+    for index in range(len(nodes) - 1, -1, -1):
+        if nodes[index].op is op:
+            return index
+    return -1
+
+
+def _uniform_presence(nodes, op: OpType, plan: Plan, stage: int) -> bool:
+    """本 stage 对这种通信节点是"每个微批都有"还是"一个都没有"。
+
+    第一版非交错、线性流水线，所以只可能是这两种。出现"有些微批有、有些没有"说明计划错了，
+    而那种错往后会变成"某个微批静默少收一次"，所以在这里就拦住。
+    """
+    count = sum(1 for node in nodes if node.op is op)
+    if count == 0:
+        return False
+    if count == plan.num_microbatches:
+        return True
+    raise ValueError(
+        f"stage {stage} 有 {count} 个 {op.name}，但 num_microbatches="
+        f"{plan.num_microbatches}：第一版要么每个微批一个，要么一个都没有"
+    )
+
+
+def _check_send_precedes_deallocate(actions, stage: int) -> None:
+    """每个发出去的微批，`SEND_FORWARD` 必须排在它的 `DEALLOCATE` 之前。
+
+    **为什么换成查这一条**：`DEALLOCATE` 现在是在每个 `BW` 的紧前面**生成**的（12.2），
+    所以"反向之前没 deallocate""同一个微批 deallocate 两次"都已经不可能发生——查它们就成了
+    永不触发的检查，而永不触发的检查是陷阱（和删 `CommDeadlockError` 同一个道理）。
+
+    但**另一件**仍然可能：计划若把 `SEND_ACT` 排到 `BW` 之后（pass 4 出错，或手写计划写反），
+    动作串就成了 `… d(mb) B(mb) … sF(mb)`。那时 `DEALLOCATE` 处没有 handle 可等（会被跳过），
+    然后**把一块已经被 deallocate 的张量发出去**——`deallocate_output_tensor` 已经把存储换成
+    `empty((1,))`，于是发出去的是垃圾，**不报错、是静默的错数据**。所以这一条要查。
+    """
+    deallocated: dict = {}
+    for position, action in enumerate(actions):
+        if action.kind is ActionKind.DEALLOCATE:
+            if action.mb in deallocated:
+                raise ValueError(f"stage {stage} 的微批 {action.mb} 被 deallocate 了两次")
+            deallocated[action.mb] = position
+        elif action.kind is ActionKind.SEND_FORWARD and action.mb in deallocated:
+            raise ValueError(
+                f"stage {stage} 的微批 {action.mb} 在 deallocate 之后才发激活："
+                f"那会把一块已经被换成 empty((1,)) 的张量发出去，静默错数据。"
+                f"顺序必须是 发 → deallocate → 反向"
+            )
