@@ -19,16 +19,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..graph import GraphConfig
+from ..options import SchedulerOptions
 from ..registry import register
 
 
 @dataclass(frozen=True)
-class OneFOneBOptions:
+class OneFOneBOptions(SchedulerOptions):
     """`1f1b` 没有任何参数。
 
     即便是空的也给一个 dataclass，不用 `None`、不用字典、不用 `**kwargs`：这样
     `Plan.produced_by` 里记下的 ``1f1b(OneFOneBOptions())`` 形状和别的调度器一致，将来真要
-    加参数也不用改调用方。
+    加参数也不用改调用方，而且读计划文件的那一层对所有调度器都是同一句
+    `build_options(name, raw)`，不用特判"这个调度器没有参数"。
+
+    没有字段要查，所以不用写 `__post_init__`。
     """
 
 
@@ -36,6 +40,7 @@ class OneFOneB:
     """非交错 1F1B。"""
 
     name = "1f1b"
+    options_cls = OneFOneBOptions
 
     def launch_counts(self, config: GraphConfig, options: OneFOneBOptions) -> tuple[int, ...]:
         """``launch[r] = min(S - r, m)``。不读全局状态，同样的输入永远给同样的输出。"""

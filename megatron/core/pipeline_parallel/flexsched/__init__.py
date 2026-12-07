@@ -17,8 +17,18 @@
 
 from .expander import expand_launch_counts, validate_launch_counts
 from .graph import GraphConfig, Node, NodeKey, OpType, Plan
+from .options import SchedulerOptions
 from .plan_io import plan_from_jsonl, plan_to_jsonl, read_plan, write_plan
-from .registry import SCHEDULERS, PlanScheduler, Scheduler, build_plan, get_scheduler, register
+from .registry import (
+    SCHEDULERS,
+    PlanScheduler,
+    Scheduler,
+    build_options,
+    build_plan,
+    get_options_cls,
+    get_scheduler,
+    register,
+)
 
 # 放在最后：导入内置调度器就等于把它们注册上，而注册要先有 registry。
 from . import schedulers  # noqa: E402  # isort: skip
@@ -32,8 +42,11 @@ __all__ = [
     "PlanScheduler",
     "SCHEDULERS",
     "Scheduler",
+    "SchedulerOptions",
+    "build_options",
     "build_plan",
     "expand_launch_counts",
+    "get_options_cls",
     "get_scheduler",
     "plan_from_jsonl",
     "plan_to_jsonl",

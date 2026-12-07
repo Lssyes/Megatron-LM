@@ -17,17 +17,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Protocol, Union
+import dataclasses
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol, Type, Union
 
 from .expander import expand_launch_counts
 from .graph import GraphConfig, Plan
+from .options import SchedulerOptions
 
 
 class Scheduler(Protocol):
     """只算启动数向量的调度器。"""
 
     name: str
+    options_cls: Type[SchedulerOptions]
 
     def launch_counts(self, config: GraphConfig, options) -> Sequence[int]:
         """返回长度 `num_stages` 的启动数向量，规则见 `docs/接口.md` 第 13 节。"""
@@ -37,6 +40,7 @@ class PlanScheduler(Protocol):
     """直接产出整份计划的调度器。"""
 
     name: str
+    options_cls: Type[SchedulerOptions]
 
     def create_schedule(self, config: GraphConfig, options) -> Plan:
         """返回一份只含计算节点的 `Plan`。"""
@@ -52,14 +56,45 @@ def register(name: str, scheduler: Union[Scheduler, PlanScheduler]) -> None:
     一个名字**只能注册一次**，重复注册抛 `ValueError`——两个调度器抢同一个名字是写错了，
     不是"后者覆盖前者"。
 
-    还会校验 `scheduler.name == name`：复制一个现成的调度器改名字时最容易漏改 `name`
-    这个类属性，这里当场拦住。
+    注册时校验三件事，错了都抛 `ValueError`：
+
+    1. `scheduler.name == name`。复制一个现成的调度器改名字时最容易漏改 `name` 这个类
+       属性，这里当场拦住。
+    2. 有 `options_cls`，而且它是个类。
+    3. `options_cls` **既是 `SchedulerOptions` 的子类，又自己加了 `@dataclass`**。光继承
+       不加 `@dataclass` 的话 `fields()` 看到的是空的，`from_dict` 会把所有字段都当成
+       "不认识的键"，那种错很难查。
     """
     if name in SCHEDULERS:
         raise ValueError(f"调度器名字 {name!r} 已经注册过了，一个名字只能注册一次")
     actual = getattr(scheduler, "name", None)
     if actual != name:
         raise ValueError(f"注册名 {name!r} 和 scheduler.name={actual!r} 不一致，两边要写一样")
+
+    options_cls = getattr(scheduler, "options_cls", None)
+    if options_cls is None:
+        raise ValueError(
+            f"调度器 {name!r} 没有 options_cls；哪怕没有参数，也要给一个空的 "
+            f"SchedulerOptions 子类，别让读计划文件的那一层特判"
+        )
+    if not isinstance(options_cls, type):
+        raise ValueError(f"调度器 {name!r} 的 options_cls 必须是一个类，拿到 {options_cls!r}")
+    if not issubclass(options_cls, SchedulerOptions):
+        raise ValueError(
+            f"调度器 {name!r} 的 options_cls={options_cls.__name__} 必须继承 SchedulerOptions"
+        )
+    # 注意：`dataclasses.is_dataclass(options_cls)` 在这里永远是 True——`__dataclass_fields__`
+    # 是从 `SchedulerOptions` 继承来的，哪怕子类忘了加 `@dataclass`。所以要查的是"声明了字段
+    # 却对 `from_dict` 不可见"，那才是忘加装饰器的真实症状。
+    declared = options_cls.__dict__.get("__annotations__", {})
+    visible = {dataclass_field.name for dataclass_field in dataclasses.fields(options_cls)}
+    invisible = sorted(field_name for field_name in declared if field_name not in visible)
+    if invisible:
+        raise ValueError(
+            f"调度器 {name!r} 的 options_cls={options_cls.__name__} 声明了字段 {invisible}，"
+            f"但它们对 from_dict 不可见：忘了加 @dataclass(frozen=True)"
+        )
+
     SCHEDULERS[name] = scheduler
 
 
@@ -70,6 +105,27 @@ def get_scheduler(name: str) -> Union[Scheduler, PlanScheduler]:
     except KeyError:
         known = sorted(SCHEDULERS)
         raise KeyError(f"没有名叫 {name!r} 的调度器，已注册的是 {known}") from None
+
+
+def get_options_cls(name: str) -> Type[SchedulerOptions]:
+    """按名字取这个调度器的 `options` 类。
+
+    读计划文件的那一层靠这个，**只有名字字符串**也能拿到正确的 options 类，不用知道有哪些
+    调度器、也不用写 if 链。名字不存在抛 `KeyError`。
+    """
+    return get_scheduler(name).options_cls
+
+
+def build_options(name: str, raw: Mapping[str, Any]) -> SchedulerOptions:
+    """按名字把一个普通 dict 变成这个调度器的 `options` 对象。
+
+    `get_options_cls(name).from_dict(raw)` 的一句话版本，读计划文件的那一层一般只用这个。
+    名字不存在抛 `KeyError`；字段不对抛 `ValueError`，消息里带字段名。
+
+    `raw` 的**值可以是已经解析好的对象**——`manual_plan` 的 `plan` 字段拿到的就是一个现成的
+    `Plan`，不是路径（决策表 2.11，见 `docs/接口.md` 第 16 节）。
+    """
+    return get_options_cls(name).from_dict(raw)
 
 
 def build_plan(name: str, config: GraphConfig, options) -> Plan:

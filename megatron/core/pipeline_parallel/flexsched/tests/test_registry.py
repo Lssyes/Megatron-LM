@@ -5,10 +5,17 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import dataclass
 
 from flexsched import registry
 from flexsched.graph import GraphConfig, Node, OpType, Plan
+from flexsched.options import SchedulerOptions
 from flexsched.registry import SCHEDULERS, build_plan, get_scheduler, register
+
+
+@dataclass(frozen=True)
+class FakeOptions(SchedulerOptions):
+    """空 options，给下面那些假调度器用。"""
 
 
 def make_config(num_stages: int = 2, num_microbatches: int = 4) -> GraphConfig:
@@ -26,6 +33,7 @@ class FakeLaunchScheduler:
     """只算向量的那种，走共用展开器。"""
 
     name = "fake_launch"
+    options_cls = FakeOptions
 
     def launch_counts(self, config: GraphConfig, options) -> tuple[int, ...]:
         return tuple(min(config.num_stages - r, config.num_microbatches)
@@ -36,6 +44,7 @@ class FakePlanScheduler:
     """直接产出整份计划的那种，跳过展开器。"""
 
     name = "fake_plan"
+    options_cls = FakeOptions
 
     def create_schedule(self, config: GraphConfig, options) -> Plan:
         return Plan(
@@ -49,6 +58,7 @@ class FakePlanScheduler:
 
 class FakeBothScheduler:
     name = "fake_both"
+    options_cls = FakeOptions
 
     def launch_counts(self, config, options):  # pragma: no cover - 只为触发报错
         return ()
@@ -59,6 +69,7 @@ class FakeBothScheduler:
 
 class FakeNeitherScheduler:
     name = "fake_neither"
+    options_cls = FakeOptions
 
 
 class RegistryTestCase(unittest.TestCase):
