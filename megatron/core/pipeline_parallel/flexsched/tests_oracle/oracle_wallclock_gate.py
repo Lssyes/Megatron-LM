@@ -122,23 +122,70 @@ def gate_from_ratio(num_stages, num_microbatches, ratio, b_over_f: float = 2.0):
     return gate(num_stages, num_microbatches, cost_f, cost_b, cost_comm)
 
 
-def ratio_where_gate_opens(
-    num_stages, num_microbatches, b_over_f: float = 2.0, hi: float = 24.0, steps: int = 24
-):
-    """二分出闸刚好打开的那个 `c/(f+b)`；整个区间都过不了就返回 `None`。
+#: 扫比值用的步长和上界。带比这个步长还窄的话会被漏掉——这是已知的分辨率限制，
+#: 不是「不会漏」。
+SCAN_STEP = 0.05
+SCAN_HI = 24.0
 
-    **这个数本身就是交付物**：它告诉 `gpu`「链路要慢到什么程度，上真机才值得」。
+
+def measurable_ratio_window(
+    num_stages, num_microbatches, b_over_f: float = 2.0, hi: float = SCAN_HI
+):
+    """过闸的比值区间 `(下沿, 上沿, 是否连续)`；整个范围都过不了返回 `None`。
+
+    ⚠️ **不许假设单调。** 这个函数原来叫 `ratio_where_gate_opens`，实现是「先看 `hi` 过不
+    过，再在 `[0.5, hi]` 上二分」——那**预设了闸一旦打开就不会关**。实测**不成立**：
+
+        S=4, m=11:  ratio 1.0 → 16.7%（过）  …  ratio 6.0 → 14.9%（不过）
+
+    闸在那里是**开在一个带里**的。于是旧实现对这种格返回 `None`，意思是「再慢也测不出」，
+    **而真相是「在一个窗口里测得出」**——一个**假的「测不出」**，比报错的数更坏，因为它会
+    让 `gpu` 放弃一个其实可测的配置（和 12.7 第 3 条那条「测不出 ≠ 没差别」同一个病）。
+
+    机制：`m` 小的时候，`c` 一大，makespan 就被那条串起来的传输链主导，而那条链对 δ=2 和
+    δ=3 差不多，于是相对优势被冲淡。`m` 大了有足够的稳态可以藏，曲线就平了、带就变成半条线。
+
+    所以**改成扫**：按 `SCAN_STEP` 走一遍，取第一个和最后一个过闸的点，并报它中间有没有
+    断开。代价是分辨率——比步长还窄的带会被漏掉，这一条写在上面。
     """
-    if gate_from_ratio(num_stages, num_microbatches, hi, b_over_f)[1] is False:
+    passing = []
+    steps = int(round((hi - EAGER_COVERAGE_RATIO) / SCAN_STEP)) + 1
+    for i in range(steps):
+        ratio = EAGER_COVERAGE_RATIO + i * SCAN_STEP
+        if gate_from_ratio(num_stages, num_microbatches, ratio, b_over_f)[1]:
+            passing.append(ratio)
+    if not passing:
         return None
-    lo = EAGER_COVERAGE_RATIO
-    for _ in range(steps):
-        mid = (lo + hi) / 2.0
-        if gate_from_ratio(num_stages, num_microbatches, mid, b_over_f)[1]:
-            hi = mid
-        else:
-            lo = mid
-    return hi
+    lo, top = passing[0], passing[-1]
+    expected = int(round((top - lo) / SCAN_STEP)) + 1
+    contiguous = len(passing) == expected
+
+    # 扫只给到步长的精度（下沿会被向上取到格点）。所以**扫出结构、再在已知的那一格里二分
+    # 求精度**：二分的前提「这一格内有且只有一次穿越」由扫描本身保证，不是假设全局单调。
+    def _refine(low, high):
+        for _ in range(20):
+            mid = (low + high) / 2.0
+            if gate_from_ratio(num_stages, num_microbatches, mid, b_over_f)[1]:
+                high = mid
+            else:
+                low = mid
+        return high
+
+    if lo > EAGER_COVERAGE_RATIO:
+        lo = _refine(max(EAGER_COVERAGE_RATIO, lo - SCAN_STEP), lo)
+    return lo, top, contiguous
+
+
+def ratio_where_gate_opens(
+    num_stages, num_microbatches, b_over_f: float = 2.0, hi: float = SCAN_HI
+):
+    """过闸区间的**下沿**；完全过不了返回 `None`。
+
+    **单给这一个数是不够的**：`m` 小的时候闸开在一个带里，光有下沿会让人以为「比它大就行」。
+    要给 `gpu` 的时候用 `measurable_ratio_window`，把上沿和连续性一起给。
+    """
+    window = measurable_ratio_window(num_stages, num_microbatches, b_over_f, hi)
+    return None if window is None else window[0]
 
 
 #: 当前「最小 GPT」配置下，`gpu` 实测**通信只占 iteration 的 0.78%**。
