@@ -26,10 +26,8 @@
 **原地改、原样返回**：pass 往传进来的那个 `Plan` 的节点里填字段（`Node` 是可变的
 dataclass，`docs/接口.md` 第 3 节），返回的就是同一个对象，返回值只为了能串起来写。
 
-攒批的 flush 判据在 `flexsched/comm_flush.py`。⚠️ **原来这里写"检查器和运行时必须调同一个
-那一份"——那句话现在是错的**：12.1a 之后运行时**逐个 `isend`/`irecv`、不攒批**，pass 链也不
-调它（12.3a 删掉了唯一的用处）。**生产路径上没有调用方**，引用它的只剩测试。
-这个模块的去留另有裁决（`design` 在 post-is-not-free 那一卡里给了判断）。
+攒批的 flush 判据那个模块（`flexsched/comm_flush.py`）**已删**：12.1a 之后运行时逐个
+`isend`/`irecv`，pass 链也不调它，生产路径上零调用方。
 
 `add_time` 扫不动时抛的 `DependencyCycleError` 带一个 `kind` 字段（`StallKind`，三个值：
 死锁 / 纯依赖环 / 不可达）。**那是接口契约**（决策表 4.21），所以从本子包导出；具体的

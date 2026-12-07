@@ -193,8 +193,9 @@ class WasADeadlockNowIsNotTest(unittest.TestCase):
     def _swapped_send_and_recv():
         """正确的 1F1B(2,1) 里 stage 0 是 `F SEND_ACT RECV_GRAD BW`；这里把发和收调反。
 
-        阻塞模型下：`should_flush` 在 `RECV_GRAD` 处切开这一批（下一个计算节点正要用
-        它），stage 0 先阻塞在"等梯度"上，而那份梯度要 stage 1 做完 `BW` 才有，
+        阻塞模型下（那个模型和它的切批判据模块都已作废，这里只是解释这份计划当年为什么
+        死锁）：这一批在 `RECV_GRAD` 处被切开，于是 stage 0 先阻塞在"等梯度"上，
+        而那份梯度要 stage 1 做完 `BW` 才有，
         stage 1 又卡在"等激活"——死锁。非阻塞模型下：两个 post 都不阻塞，stage 0 直接
         走到 `BW` 才等，而那时激活早已发出。
         """
