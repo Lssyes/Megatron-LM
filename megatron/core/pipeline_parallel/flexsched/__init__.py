@@ -1,0 +1,16 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""flexsched：可扩展的流水线并行调度计划（plan）。
+
+本包分三层（详见 `docs/接口.md`）：
+
+1. 调度器：纯函数，只写计算节点（``F`` / ``BW``），不写通信。
+2. post-processing：一串 pass，自动补齐依赖、对端 stage、时间、收发节点。
+3. 运行时：哑执行器，按节点列表顺序执行，不做任何调度决策。
+
+本包第 1 到第 5 个 PR 的代码是纯 Python：不依赖 torch，也不依赖本仓库其他
+模块，审阅的人在自己的笔记本上就能跑全部测试。
+
+许可证与归属见本目录 ``LICENSE-NOTICE.md``；对上游已有文件的改动逐条记在本
+目录 ``上游改动清单.md``。
+"""
