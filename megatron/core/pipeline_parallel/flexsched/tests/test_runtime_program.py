@@ -460,3 +460,77 @@ class TestDeltaCoverage(unittest.TestCase):
             self.assertGreater(
                 widths[delta], widths[1], f"δ={delta} 的窗口该比 δ=1 宽，实测 {widths}"
             )
+
+
+class ForwardOrderTest(unittest.TestCase):
+    """"这是第几个前向"从**位置**数，不从微批号猜。
+
+    **为什么这组测试存在**：`checkpoint_activations_microbatch` 原来直接拿微批号当"第几个
+    前向"，依据是"展开器保证每个 stage 的前向按微批号递增发"。手写计划这条路**绕开展开器**，
+    而 `F1, F0, …` 这种计划整条 pass 链都放行（走手写计划那张卡时实测），于是那个依据在那条
+    路上不成立——窗口按错的序号算，**而且不报错**。
+    """
+
+    def test_in_order_plans_are_unchanged(self) -> None:
+        """展开器产出的计划里 `forward_order` 就是 `(0, 1, 2, ...)`，所以行为逐位不变。
+
+        这一条钉的是"这次重构没改任何已有行为"：对按序的计划，新的
+        `forward_index(mb) % peak` 和原来的 `mb % peak` 必须给出同一个答案。
+        """
+        for num_stages in (2, 3, 4):
+            for num_microbatches in (num_stages, num_stages + 3):
+                plan = with_comm_nodes(one_f_one_b_plan(num_stages, num_microbatches))
+                for stage in range(num_stages):
+                    program = build_stage_program(plan, stage)
+                    with self.subTest(S=num_stages, m=num_microbatches, stage=stage):
+                        self.assertEqual(
+                            program.forward_order, tuple(range(num_microbatches))
+                        )
+                        for mb in range(num_microbatches):
+                            self.assertEqual(program.forward_index(mb), mb)
+                            for limit in (None, 0, 1, 2):
+                                expected = (
+                                    None
+                                    if limit is None
+                                    else mb % program.max_outstanding_backprops >= limit
+                                )
+                                self.assertEqual(
+                                    program.checkpoint_activations_microbatch(mb, limit),
+                                    expected,
+                                )
+
+    def test_an_out_of_order_plan_gets_the_right_ordinal(self) -> None:
+        """手写计划把 stage 0 的前向写成 `F1, F0`：第 0 个前向是 mb 1，第 1 个是 mb 0。
+
+        **按微批号算会给出相反的答案**，这一条就是在钉那个差别。
+        """
+        plan = one_f_one_b_plan(2, 2)
+        nodes = plan.stages[0]
+        forwards = [index for index, node in enumerate(nodes) if node.op is OpType.F]
+        self.assertEqual(len(forwards), 2, "夹具假设 stage 0 有两个前向")
+        nodes[forwards[0]], nodes[forwards[1]] = nodes[forwards[1]], nodes[forwards[0]]
+        program = build_stage_program(with_comm_nodes(plan), 0)
+
+        self.assertEqual(program.forward_order, (1, 0))
+        self.assertEqual(program.forward_index(1), 0)
+        self.assertEqual(program.forward_index(0), 1)
+
+        peak = program.max_outstanding_backprops
+        self.assertEqual(program.checkpoint_activations_microbatch(1, 1), 0 % peak >= 1)
+        self.assertEqual(program.checkpoint_activations_microbatch(0, 1), 1 % peak >= 1)
+        # 按微批号算会把这两个答案调个头——那正是修掉的那个 bug。
+        self.assertNotEqual(
+            program.checkpoint_activations_microbatch(1, 1),
+            program.checkpoint_activations_microbatch(0, 1),
+        )
+
+    def test_the_switch_being_off_still_short_circuits(self) -> None:
+        """没开部分重计算时仍然返回 `None`。这一条说明那个 bug 的**作用范围**。"""
+        program = build_stage_program(with_comm_nodes(one_f_one_b_plan(2, 2)), 0)
+        self.assertIsNone(program.checkpoint_activations_microbatch(0, None))
+
+    def test_an_unknown_microbatch_is_refused(self) -> None:
+        program = build_stage_program(with_comm_nodes(one_f_one_b_plan(2, 2)), 0)
+        with self.assertRaises(ValueError) as caught:
+            program.forward_index(99)
+        self.assertIn("99", str(caught.exception))

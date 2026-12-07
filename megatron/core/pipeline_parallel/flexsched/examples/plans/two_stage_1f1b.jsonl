@@ -1,0 +1,17 @@
+{"num_stages": 2, "num_microbatches": 4, "num_layer_groups": 2, "produced_by": "hand-written: 2 stages, 4 microbatches, 1F1B"}
+{"op": "F", "stage": 0, "mb": 0, "layer_group": 0, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "F", "stage": 0, "mb": 1, "layer_group": 0, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "BW", "stage": 0, "mb": 0, "layer_group": 0, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "F", "stage": 0, "mb": 2, "layer_group": 0, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "BW", "stage": 0, "mb": 1, "layer_group": 0, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "F", "stage": 0, "mb": 3, "layer_group": 0, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "BW", "stage": 0, "mb": 2, "layer_group": 0, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "BW", "stage": 0, "mb": 3, "layer_group": 0, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "F", "stage": 1, "mb": 0, "layer_group": 1, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "BW", "stage": 1, "mb": 0, "layer_group": 1, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "F", "stage": 1, "mb": 1, "layer_group": 1, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "BW", "stage": 1, "mb": 1, "layer_group": 1, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "F", "stage": 1, "mb": 2, "layer_group": 1, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "BW", "stage": 1, "mb": 2, "layer_group": 1, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "F", "stage": 1, "mb": 3, "layer_group": 1, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}
+{"op": "BW", "stage": 1, "mb": 3, "layer_group": 1, "recv_peer_stage": null, "send_peer_stage": null, "comm_peer_stage": null, "comm_pair_id": null, "start_time": null, "end_time": null}

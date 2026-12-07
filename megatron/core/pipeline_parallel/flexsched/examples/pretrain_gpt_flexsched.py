@@ -35,19 +35,26 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
-def add_entry_args(parser):
-    """本脚本自己的两个参数。
+#: 没给 `--flexsched-scheduler` 时用哪个。**默认值不写在 argparse 里**，这样才分得清
+#: "用户没给"和"用户显式给了 1f1b"——给了计划文件又显式点名别的调度器是矛盾的，要报错。
+DEFAULT_SCHEDULER = "1f1b"
 
-    和包里 `flexsched/arguments.py` 的 `--flexsched-plan-file` 并存不冲突：那一个留给读计划
-    文件那一层，这两个是在它落地之前的临时入口。
+
+def add_entry_args(parser):
+    """本脚本自己的三个参数。
+
+    **`--flexsched-plan-file` 不在这里**：它定义在包里（`flexsched/arguments.py`），由上游那
+    两行钩子挂进同一个 parser，所以这里读 `args.flexsched_plan_file` 就能拿到。
+    **读它的人是本脚本**，不是包——见 `build_schedule_plan` 的 docstring。
     """
     group = parser.add_argument_group(title='flexsched entry script')
     group.add_argument(
         '--flexsched-scheduler',
         type=str,
-        default='1f1b',
-        help='Which registered scheduler builds the plan: 1f1b, eager_1f1b, h1f1b, '
-        'manual_launch or manual_plan.',
+        default=None,
+        help='Which registered scheduler builds the plan: 1f1b, eager_1f1b, h1f1b or '
+        'manual_launch. Defaults to 1f1b. Leave it unset when you pass '
+        '--flexsched-plan-file, which selects manual_plan.',
     )
     group.add_argument(
         '--flexsched-launch',
@@ -85,18 +92,27 @@ def build_graph_config(args):
         args.micro_batch_size * args.data_parallel_size
     )
 
-    needed = get_cost_fields(args.flexsched_scheduler)
+    name = chosen_scheduler(args)
+    needed = get_cost_fields(name)
     if needed and not args.flexsched_costs:
         raise ValueError(
-            f"调度器 {args.flexsched_scheduler!r} 要代价字段 {list(needed)}，"
+            f"调度器 {name!r} 要代价字段 {list(needed)}，"
             f"请给 --flexsched-costs forward_ms,backward_ms,link_ms[,...]"
         )
-    if args.flexsched_costs and not needed:
+    # `manual_plan` 的 `cost_fields` 是空的——它不看代价来**产出**计划（计划是人写的）。
+    # 但 **pass 4 要代价来算时间**，而一份手写计划的时间正是写它的人想看的东西
+    # （比较两种排法的 makespan）。所以这条路上 `--flexsched-costs` 是**可给可不给**：
+    # 给了就进 `GraphConfig`、pass 4 算出真时间；不给就全是 0，计划照样能跑，只是时间无意义。
+    #
+    # ⚠️ 别的调度器这里**没有放开**：它们仍然是"声明不看代价就不许给"。
+    # 那条口径有一个我查出来的问题（五个调度器里四个声明 `cost_fields = ()`，于是那四条路
+    # 的时间全是 0），但那是另一件事，已经报给监工，不在这一卡里改。
+    if args.flexsched_costs and not needed and name != "manual_plan":
         raise ValueError(
-            f"调度器 {args.flexsched_scheduler!r} 不看任何代价，却给了 --flexsched-costs"
+            f"调度器 {name!r} 不看任何代价，却给了 --flexsched-costs"
         )
 
-    if needed:
+    if args.flexsched_costs:
         numbers = [float(piece) for piece in args.flexsched_costs.split(',')]
         if len(numbers) != 2 + (num_stages - 1):
             raise ValueError(
@@ -119,31 +135,76 @@ def build_graph_config(args):
     )
 
 
+def chosen_scheduler(args) -> str:
+    """这一次用哪个调度器，以及"给了计划文件"和"点名了调度器"这两件事的冲突检查。
+
+    * 给了 `--flexsched-plan-file` → `manual_plan`（那份计划就是全部内容）；
+    * 同时又显式点名别的调度器 → **报错**。两者都给说明用户以为其中一个生效，
+      而静默挑一个就是让人以为自己设的参数起了作用（卡 004 补充裁决里那条口径）。
+    """
+    if getattr(args, "flexsched_plan_file", None):
+        if args.flexsched_scheduler not in (None, "manual_plan"):
+            raise ValueError(
+                f"同时给了 --flexsched-plan-file 和 --flexsched-scheduler "
+                f"{args.flexsched_scheduler!r}：一份手写计划走的只能是 manual_plan。"
+                f"去掉 --flexsched-scheduler，或者去掉计划文件"
+            )
+        return "manual_plan"
+    if args.flexsched_scheduler == "manual_plan":
+        raise ValueError(
+            "--flexsched-scheduler manual_plan 要一份计划，请给 --flexsched-plan-file。"
+            "manual_plan 自己不读文件（它的 options 收的是已经解析好的 Plan），"
+            "读文件是本入口脚本的活"
+        )
+    return args.flexsched_scheduler or DEFAULT_SCHEDULER
+
+
 def build_schedule_plan(args, config):
-    """产出计划并过完五个 pass（pass 3 顺带查依赖环、pass 5 查通信死锁）。"""
+    """产出计划并过完五个 pass（pass 3 顺带查依赖环、pass 5 查通信死锁）。
+
+    ## 为什么**读计划文件的是本脚本**，不是包里的 dispatch
+
+    `--flexsched-plan-file` 定义在包里，但读它、把它变成 `Plan` 的是这里。三条理由，
+    前两条有东西钉着：
+
+    1. **包里任何东西都不许自己激活。** `runtime/dispatch.py` 的设计是"没有环境变量或命令行
+       参数能自动激活它，只有入口脚本显式调 `activate`"，而 `tests/test_dispatch.py` 有一条
+       测试在守这件事（它扫全包，确认除入口脚本外没有别的 `activate` 调用方）。让包读一个
+       参数来激活自己，会把那条测试和那条设计一起拆掉。
+    2. **IO 不进包的纯 Python 那半边。** `manual_plan` 的 docstring 写得很硬：
+       "路径永远不进调度器"，`options.plan` 收的是**已经解析好的 `Plan`**。读文件这件事归
+       "读计划文件的那一层"，而在今天这个仓库里那一层就是本入口脚本。
+    3. **上游面不动。** 上游只有那 2 文件 5 行，而且那 5 行只读本包自己的注册位。
+       把读文件挪进包里不会增加上游行数，但会把"包会不会自己动起来"这个问题重新打开。
+    """
     from megatron.core.pipeline_parallel.flexsched import (
         build_options,
         build_plan,
         get_options_cls,
+        read_plan,
     )
     from megatron.core.pipeline_parallel.flexsched.passes import run_passes
+
+    name = chosen_scheduler(args)
+
+    if name == "manual_plan":
+        # 手写计划这条路：读文件 -> Plan -> options。`build_plan` 会校一遍它和 config 的三个
+        # 计数对不对得上，`run_passes` 再补齐依赖、对端、收发节点和时间。
+        plan = read_plan(args.flexsched_plan_file)
+        options = build_options("manual_plan", {"plan": plan})
+        return run_passes(build_plan("manual_plan", config, options), config)
 
     fields = {}
     if args.flexsched_launch:
         fields["launch"] = [int(piece) for piece in args.flexsched_launch.split(',')]
-    elif "launch" in get_options_cls(args.flexsched_scheduler).field_names():
+    elif "launch" in get_options_cls(name).field_names():
         raise ValueError(
-            f"调度器 {args.flexsched_scheduler!r} 要一个启动数向量，请给 --flexsched-launch"
-            f"（例如 4,1）"
+            f"调度器 {name!r} 要一个启动数向量，请给 --flexsched-launch（例如 4,1）"
         )
-    if args.flexsched_launch and "launch" not in get_options_cls(
-        args.flexsched_scheduler
-    ).field_names():
-        raise ValueError(
-            f"调度器 {args.flexsched_scheduler!r} 不收启动数向量，却给了 --flexsched-launch"
-        )
-    options = build_options(args.flexsched_scheduler, fields)
-    return run_passes(build_plan(args.flexsched_scheduler, config, options), config)
+    if args.flexsched_launch and "launch" not in get_options_cls(name).field_names():
+        raise ValueError(f"调度器 {name!r} 不收启动数向量，却给了 --flexsched-launch")
+    options = build_options(name, fields)
+    return run_passes(build_plan(name, config, options), config)
 
 
 def activate(args) -> None:
@@ -158,8 +219,10 @@ def activate(args) -> None:
     dispatch.activate(
         plan,
         forward_backward_flexsched,
-        scheduler=args.flexsched_scheduler,
+        scheduler=chosen_scheduler(args),
         costs=args.flexsched_costs,
+        # 手写计划这条路上，"用的是哪份文件"是报错时最要紧的一条线索。
+        plan_file=getattr(args, "flexsched_plan_file", None),
     )
     print(
         f"[flexsched] 计划已登记：{plan.produced_by}；"
