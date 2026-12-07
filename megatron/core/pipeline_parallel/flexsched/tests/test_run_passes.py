@@ -28,10 +28,12 @@ class RunPassesTest(unittest.TestCase):
                 self.assertIs(run_passes(plan, fx.config_for(plan)), plan)
                 for stage, nodes in enumerate(plan.stages):
                     for node in nodes:
-                        if node.op.is_computation():
-                            self.assertIsNotNone(node.start_time)
-                            self.assertIsNotNone(node.end_time)
-                        else:
+                        # 顺序改成"先插收发、再算时间"之后（决策表 4.12），
+                        # **通信节点也有时间**。
+                        self.assertIsNotNone(node.start_time)
+                        self.assertIsNotNone(node.end_time)
+                        self.assertGreater(node.end_time, node.start_time)
+                        if not node.op.is_computation():
                             self.assertIsNotNone(node.comm_pair_id)
                             self.assertIsNotNone(node.comm_peer_stage)
                             self.assertNotEqual(node.comm_peer_stage, stage)
@@ -43,6 +45,72 @@ class RunPassesTest(unittest.TestCase):
         run_passes(plan, fx.config_for(plan))
         text = plan_to_jsonl(plan)
         self.assertEqual(plan_from_jsonl(text), plan)
+
+    def test_the_pass_order_is_the_one_the_decision_table_fixed(self):
+        # 决策表 4.12：pre_validate → add_peer_stage → insert_comm_nodes → add_time
+        # → validate_comm。这里按调用先后记一笔，谁改顺序都会看到这条。
+        called = []
+        import flexsched.passes.run as run_module
+
+        originals = {}
+        for name in (
+            "pre_validate",
+            "add_peer_stage",
+            "insert_comm_nodes",
+            "add_time",
+            "validate_comm",
+        ):
+            originals[name] = getattr(run_module, name)
+
+        def record(name):
+            def wrapper(*args, **kwargs):
+                called.append(name)
+                return originals[name](*args, **kwargs)
+
+            return wrapper
+
+        for name in originals:
+            setattr(run_module, name, record(name))
+        try:
+            plan = fx.one_f_one_b_plan(2, 2)
+            run_module.run_passes(plan, fx.config_for(plan))
+        finally:
+            for name, original in originals.items():
+                setattr(run_module, name, original)
+
+        self.assertEqual(
+            called,
+            [
+                "pre_validate",
+                "add_peer_stage",
+                "insert_comm_nodes",
+                "add_time",
+                "validate_comm",
+            ],
+        )
+
+    def test_stalling_on_dependencies_and_on_communication_are_told_apart(self):
+        """"扫不动"的根因分两种，异常类型要分得清。
+
+        `add_time` 排在插收发节点之后，于是一个卡住的计算节点**看起来**是卡在它前面那个
+        `RECV_*` 上。所以类型不能按"队首是计算还是通信"来判，而是按"把通信节点摘掉还走不
+        走得通"：走不通是依赖环（本 pass 的职责），走得通是收发配不上（pass 5 的职责）。
+        """
+        cycle = fx.cycle_plan()
+        with self.assertRaises(DependencyCycleError) as caught:
+            run_passes(cycle, fx.config_for(cycle))
+        self.assertIn("依赖有环", str(caught.exception))
+
+        reordered = fx.one_f_one_b_plan(2, 2)
+        reordered.stages[1] = [
+            fx.find(reordered, 1, OpType.F, 1),
+            fx.find(reordered, 1, OpType.F, 0),
+            fx.find(reordered, 1, OpType.BW, 0),
+            fx.find(reordered, 1, OpType.BW, 1),
+        ]
+        with self.assertRaises(CommDeadlockError) as caught:
+            run_passes(reordered, fx.config_for(reordered))
+        self.assertIn("不是依赖环", str(caught.exception))
 
     def test_no_switch_to_turn_the_checker_off(self):
         # 决策表 4.7：不许有 validate=False 这类开关。签名只认计划和 config。

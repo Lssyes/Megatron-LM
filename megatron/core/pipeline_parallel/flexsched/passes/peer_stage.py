@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # Portions derived from sail-sg/zero-bubble-pipeline-parallelism (BSD-3-Clause).
 
-"""pass 2：`add_peer_stage` —— 填 `recv_peer_stage` 和 `send_peer_stage`。
+"""`add_peer_stage` —— 填 `recv_peer_stage` 和 `send_peer_stage`。
 
 做法：用 `Node.get_prev_key()` 建一张 `NodeKey → Node` 的**全局**索引（跨 stage），
 再给每个计算节点填两个字段：
@@ -73,7 +73,7 @@ def _build_index(plan: Plan):
             if not node.op.is_computation():
                 raise PlanValidationError(
                     f"add_peer_stage：{where} 是通信节点。这个 pass 只能在插收发节点"
-                    f"（pass 4）之前跑，输入里只能有计算节点"
+                    f"（`insert_comm_nodes`）之前跑，输入里只能有计算节点"
                 )
             key = node.key()
             if key in index:
@@ -81,7 +81,7 @@ def _build_index(plan: Plan):
                 raise PlanValidationError(
                     f"add_peer_stage：{fmt_key(key)} 出现了两次"
                     f"（{locate(first[0], first[1], first[2])} 和 {where}），"
-                    f"没法建全局索引。先过 pass 1 pre_validate"
+                    f"没法建全局索引。先过 `pre_validate`"
                 )
             index[key] = (stage, index_in_stage, node)
     return index

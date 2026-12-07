@@ -25,7 +25,7 @@ import unittest
 import plan_fixtures as fx
 import flexsched
 from flexsched import comm_flush
-from flexsched.passes import comm_validate, run_passes
+from flexsched.passes import comm_validate, run_passes, timing
 
 PACKAGE_ROOT = pathlib.Path(flexsched.__file__).resolve().parent
 
@@ -37,6 +37,33 @@ class SharedFlushPredicateTest(unittest.TestCase):
         self.assertEqual(
             id(comm_validate.comm_flush.should_flush), id(comm_flush.should_flush)
         )
+
+    def test_the_timing_pass_holds_the_same_one_too(self):
+        # add_time 也要按同一份判据切批（它要算每一批的提交时刻），所以同样只许
+        # 通过 comm_flush 这个模块拿。
+        self.assertIs(timing.comm_flush, comm_flush)
+        self.assertIs(timing.comm_flush.collect_batch, comm_flush.collect_batch)
+        self.assertIs(comm_validate.comm_flush.collect_batch, comm_flush.collect_batch)
+
+    def test_both_passes_go_through_the_shared_batching(self):
+        plan = fx.one_f_one_b_plan(2, 2)
+        callers = []
+        original = comm_flush.collect_batch
+
+        def recording(nodes, start, forward_only):
+            callers.append(forward_only)
+            return original(nodes, start, forward_only)
+
+        comm_flush.collect_batch = recording
+        try:
+            run_passes(plan, fx.config_for(plan))
+        finally:
+            comm_flush.collect_batch = original
+
+        # add_time 和 validate_comm 各自切过批，而且两边都按 forward_only=False 切
+        # —— 切得不一样，时间和死锁判定就会对不上（决策表 4.7）。
+        self.assertGreaterEqual(len(callers), 2)
+        self.assertEqual(set(callers), {False})
 
     def test_checker_actually_calls_it(self):
         plan = fx.one_f_one_b_plan(2, 2)
@@ -74,6 +101,14 @@ class SharedFlushPredicateTest(unittest.TestCase):
             "flush 判据只许有一处定义（决策表 4.7）；多出来的那份必须删掉，改成 "
             "import flexsched.comm_flush",
         )
+        # 切批和判据是同一件事，同样只许有一处定义。
+        batchers = [
+            path.relative_to(PACKAGE_ROOT).as_posix()
+            for path in sorted(PACKAGE_ROOT.rglob("*.py"))
+            if re.search(r"^\s*def collect_batch\b", path.read_text(encoding="utf-8"),
+                         re.MULTILINE)
+        ]
+        self.assertEqual(batchers, ["comm_flush.py"])
         for name, source in users:
             if name in ("comm_flush.py", "tests/test_comm_flush.py"):
                 continue

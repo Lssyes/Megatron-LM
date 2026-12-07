@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # Portions derived from sail-sg/zero-bubble-pipeline-parallelism (BSD-3-Clause).
 
-"""pass 1：`pre_validate` —— 只做静态检查，一个字段都不改。
+"""`pre_validate` —— 只做静态检查，一个字段都不改。
 
 调度器交出来的计划先过这一关。这里拦住的全是"人或调度器写错了"的问题，而且每一条
 都带定位信息（哪个 stage、哪个节点、违反了第几条），不只说"计划不合法"。
@@ -17,7 +17,7 @@
 2     每个 `(layer_group, mb)` 的 `F` 恰好一次（不许漏、不许重复）。
 3     每个 `(layer_group, mb)` 的 `BW` 恰好一次。
 4     同一个 stage 的列表里，某个 `(layer_group, mb)` 的 `BW` 不许排在它的 `F` 之前。
-5     输入里不许出现通信节点。收发是 pass 4 插的，这一关之前不该有。
+5     输入里不许出现通信节点。收发是 `insert_comm_nodes` 插的，这一关之前不该有。
 6     `mb` 必须在 `[0, num_microbatches)`，`layer_group` 必须在
       `[0, num_layer_groups)`。
 ====  ====================================================================
@@ -67,7 +67,7 @@ def _check_nodes(plan: Plan) -> None:
             if node.op.is_communication():
                 raise PlanValidationError(
                     f"pre_validate 规则 5：{where} 是通信节点。这个 pass 的输入只能有"
-                    f"计算节点（F / BW），收发节点由 pass 4 insert_comm_nodes 插入"
+                    f"计算节点（F / BW），收发节点由 `insert_comm_nodes` 插入"
                 )
             if node.stage != stage:
                 raise PlanValidationError(
@@ -120,7 +120,7 @@ def _check_order(plan: Plan) -> None:
     """规则 4：同一个 stage 的列表里，`BW` 不许排在同一个 `(layer_group, mb)` 的 `F` 之前。
 
     只在**同一个 stage 的列表里**比较位置：两者落在不同 stage 时，谁先谁后由依赖和
-    各自的列表顺序决定，那是 pass 3 的离散事件模拟管的事（走不动它会报环）。
+    各自的列表顺序决定，那是 `add_time` 的离散事件模拟管的事（走不动它会报环）。
 
     跑到这里时规则 2、3 已经过了，所以同一个 `(op, layer_group, mb)` 在整份计划里只
     出现一次，下面那张表每个键只会被写一次。

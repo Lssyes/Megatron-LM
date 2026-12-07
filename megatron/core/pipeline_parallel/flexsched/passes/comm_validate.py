@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # Portions derived from sail-sg/zero-bubble-pipeline-parallelism (BSD-3-Clause).
 
-"""pass 5：`validate_comm` —— 查收发的位置，再证明这份计划不会通信死锁。
+"""`validate_comm` —— 查收发的位置，再证明这份计划不会通信死锁。
 
 两件事，顺序是定死的：**先查位置，再模拟**。位置错了就先报位置，因为那是更基本、
 报错也更好读的问题。
@@ -17,19 +17,19 @@
 * 消费者在这个接收**后面**（接收挂晚了）；
 * 本 stage 上**根本没有**这个消费者（一个没人用的接收同样是 bug）。
 
-为什么必须有人查这条：文档只要求 pass 4"插对"，而 pass 5 原来只管配对消解，于是这条
-性质**没有被指派给任何 pass** —— pass 4 插错了没有任何检查会说话，而运行时是哑执行器，
+为什么必须有人查这条：文档只要求 `insert_comm_nodes` "插对"，而本 pass 原来只管配对消解，于是这条
+性质**没有被指派给任何 pass** —— 插错了没有任何检查会说话，而运行时是哑执行器，
 前向会去读一份还没到的激活，**bf16 下未必看得出来**。这类静默错误最难查。
 缺口是 `oracle` 独立写裁判套时发现的（决策表 4.13）。
 
-发送节点这边不查对称的那条：`SEND_*` 的位置由 pass 4 定成"紧跟在产出它的计算节点
-之后"，产出者在它前面；这条由 pass 4 自己的测试把守。
+发送节点这边不查对称的那条：`SEND_*` 的位置由 `insert_comm_nodes` 定成"紧跟在产出它的计算节点
+之后"，产出者在它前面；这条由 `insert_comm_nodes` 自己的测试把守。
 
 二、死锁模拟
 ------------
 
 * 每个 stage 一个游标，按列表顺序往前走。
-* 计算节点直接走过（它们的依赖已经由 pass 1/2/3 把守）。
+* 计算节点直接走过（它们的依赖已经由 `pre_validate` / `add_peer_stage` / `add_time` 把守）。
 * 走到通信节点就开始攒批，攒到 `comm_flush.should_flush` 说该发了为止。这一批"发出
   去"之后，**本 stage 要等这一批里的每一对都配上才能继续往下走**。
 * 两边都在"已发出"的批里、`comm_pair_id` 相同、op 互为对端的那一对，一起消掉。
@@ -140,29 +140,12 @@ def _simulate(plan: Plan) -> Plan:
 
 
 def _collect_batch(nodes, start):
-    """从 `start`（一个通信节点）开始攒一批，攒到判据说该发为止。"""
-    batch = []
-    position = start
-    while position < len(nodes):
-        node = nodes[position]
-        if not node.op.is_communication():
-            break
-        batch.append(node)
-        next_node = nodes[position + 1] if position + 1 < len(nodes) else None
-        if comm_flush.should_flush(
-            node, next_node, _next_compute(nodes, position + 1), _FORWARD_ONLY
-        ):
-            break
-        position += 1
-    return batch
+    """从 `start`（一个通信节点）开始攒一批。
 
-
-def _next_compute(nodes, start):
-    """`nodes` 里从 `start` 起的第一个计算节点；没有就返回 `None`。"""
-    for node in nodes[start:]:
-        if node.op.is_computation():
-            return node
-    return None
+    切批调共用的那一份（`comm_flush.collect_batch`），`add_time` 调的也是它 ——
+    两边必须切得一样，否则时间和死锁判定会对不上（决策表 4.7）。
+    """
+    return [nodes[index] for index in comm_flush.collect_batch(nodes, start, _FORWARD_ONLY)]
 
 
 def _match_pairs(posted) -> int:

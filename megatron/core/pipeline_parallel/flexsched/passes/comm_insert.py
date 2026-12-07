@@ -1,10 +1,10 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # Portions derived from sail-sg/zero-bubble-pipeline-parallelism (BSD-3-Clause).
 
-"""pass 4：`insert_comm_nodes` —— 为每条跨 stage 的依赖边插一对收发节点。
+"""`insert_comm_nodes` —— 为每条跨 stage 的依赖边插一对收发节点。
 
 哪些边要插：边由 `Node.get_prev_key()` 给出（依赖规则只有那一份），**前驱和自己落在
-不同 stage** 的就是一条跨 stage 边。同 stage 的边（pass 2 填出来的
+不同 stage** 的就是一条跨 stage 边。同 stage 的边（`add_peer_stage` 填出来的
 `recv_peer_stage is None`，例如最后一个层组的 `BW`，前驱是同组的 `F`）不插。
 
 插什么：
@@ -26,26 +26,30 @@
 意思："这个节点的数据在本 stage 上属于哪个层组"，于是每个 rank 只看自己那一列就能
 推理 —— `comm_flush.should_flush` 判"下一个计算节点正要用这个 recv"就直接受益于它。
 
-插在哪（本 pass 唯一需要自己定规则的地方，见下）
--------------------------------------------------
+插在哪：**"最早安全位置"规则**（决策表 4.11 已定）
+---------------------------------------------------
 
-* `SEND_*`：**紧跟在产出它的计算节点之后**（任务卡第 5 步明文规定）。
+* `SEND_*`：**紧跟在产出它的计算节点之后**。
 * `RECV_*`：**紧挨着插在消费它的计算节点之前**，也就是本 stage 列表中该计算节点的
   前一个位置。
 
-称它 **"最早安全位置"规则**。一个计算节点最多只有一个前驱（`get_prev_key` 返回单值），
-所以"消费它的计算节点之前那一格"是唯一确定的位置，不含任何"看情况"。
+一个计算节点最多只有一个前驱（`get_prev_key` 返回单值），所以"消费它的计算节点之前那一
+格"是唯一确定的位置，不含任何"看情况"。位置对不对由 `validate_comm` 把守（决策表 4.13）。
 
-为什么不是"尽量早"（和任务卡第 5 步的出入，已在回执里逐条写明）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+**这条规则的代价：第一版放弃了通信和计算的重叠。** 完整的口径（"位置"和"攒批"是两件事、
+为什么挪早反而会死锁、这笔账留给谁）在 `docs/接口.md` 第 9.1 节，那份是给所有角色看的。
+下面只记为什么不能照"尽量早"写。
 
-任务卡建议"插在本 stage 列表中该计算节点之前、且不早于产生这次接收所依赖的那个节点
-的最早位置"。按那条规则实现之后，**最朴素的 1F1B（2 个 stage、2 个微批）会被 pass 5
-判为死锁，而且那是真死锁，不是假阳性**。证据是一条测试：
+为什么不是"尽量早"
+~~~~~~~~~~~~~~~~~~
+
+按"插在本 stage 列表中该计算节点之前、且不早于产生这次接收所依赖的那个节点的最早位置"
+实现之后，**最朴素的 1F1B（2 个 stage、2 个微批）会被 `validate_comm` 判为死锁，而且那是
+真死锁，不是假阳性**。证据是一条测试：
 `tests/test_validate_comm.py::EagerRecvPlacementTest`，它手写的就是"尽量早"规则对那份
 1F1B 产出的计划。
 
-根子在于 pass 5（和运行时）的攒批语义：一批发出去之后，本 stage 要等这一批里的每一对
+根子在于 `validate_comm`（和运行时）的攒批语义：一批发出去之后，本 stage 要等这一批里的每一对
 都配上才能往下走。所以**接收挂得越早，本 stage 阻塞得就越早**：
 
 * stage 0 在 `F(mb1)` 之前就挂上 `RECV_GRAD(mb0)` → 它要先等 mb0 的梯度回来才肯算
@@ -58,11 +62,11 @@
 于是 1F1B 稳态里 `SEND_ACT(mb_k)` 和 `RECV_GRAD(mb_{k-w})` 正好合成一次
 `batch_isend_irecv` —— 和上游 Megatron 1F1B 把 send-forward / recv-backward 融在一起
 发是同一个形状。少开 p2p kernel 这个目的达到了，"提前挂上和计算重叠"则要等运行时把
-flush 做成非阻塞（发出去拿着 handle、真要用时才 wait）才有意义；那是运行时的语义，
-不是本 pass 能决定的事，已在回执里请监工裁。
+flush 做成非阻塞（提交完拿着 handle、真要用那个张量时才 wait）才有意义；那是运行时的
+语义，不是本 pass 能单方面决定的事（决策表 4.11 把这笔账记在运行时和时间线那两步）。
 
-本 pass 只插节点，**不填时间**：`start_time` / `end_time` 由 pass 3 在它之前跑，所以
-通信节点的这两个字段是 `None`。这是任务卡定下的 pass 顺序（1→2→3→4→5）的直接结果。
+本 pass 只插节点，**不填时间**：时间由 `add_time` 在本 pass **之后**填（决策表 4.12），
+所以本 pass 交出来的通信节点，`start_time` / `end_time` 还是 `None`。
 """
 
 from __future__ import annotations
@@ -128,7 +132,7 @@ def _build_index(plan: Plan):
                 raise PlanValidationError(
                     f"insert_comm_nodes：{fmt_key(key)} 出现了两次"
                     f"（{locate(first[0], first[1], first[2])} 和 {where}）。"
-                    f"先过 pass 1 pre_validate"
+                    f"先过 `pre_validate`"
                 )
             index[key] = (stage, position, node)
     return index

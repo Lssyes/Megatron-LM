@@ -6,9 +6,9 @@
 分两类，**类型本身就带信息**：
 
 * `PlanValidationError`（`ValueError` 的子类）：静态检查发现计划本身写错了。
-  pass 1、pass 2、pass 4 用它。
+  `pre_validate`、`add_peer_stage`、`insert_comm_nodes` 用它。
 * `DependencyCycleError` / `CommDeadlockError`（`RuntimeError` 的子类）：模拟推进
-  时走不动了。pass 3 和 pass 5 用它们。
+  时走不动了。`add_time` 和 `validate_comm` 用它们。
 
 为什么静态错用 `ValueError`、模拟走不动用 `RuntimeError`：本包已落地的
 `graph.py` / `plan_io.py` 对"输入写错了"一律抛 `ValueError`，这里跟着它；而
@@ -19,7 +19,7 @@
 
     stage 1 第 3 个节点（op=BW, mb=0, layer_group=1, node.stage=1）
 
-`node.stage` 也打出来，是因为 pass 1 要拦的第一条恰好就是"节点的 stage 字段和它
+`node.stage` 也打出来，是因为 `pre_validate` 要拦的第一条恰好就是"节点的 stage 字段和它
 所在的 `plan.stages` 下标不一致"，那时两个数不一样，信息里都要有。
 """
 
@@ -40,11 +40,11 @@ class MissingDependencyError(PlanValidationError):
 
 
 class DependencyCycleError(RuntimeError):
-    """pass 3 的离散事件模拟扫不动了：依赖有环，或者有节点不可达。"""
+    """`add_time` 的离散事件模拟扫不动了：依赖有环，或者有节点不可达。"""
 
 
 class CommDeadlockError(RuntimeError):
-    """pass 5 的收发模拟一轮下来没有任何一对能配上：通信死锁。"""
+    """`validate_comm` 的收发模拟一轮下来没有任何一对能配上：通信死锁。"""
 
 
 def locate(stage: int, index: int, node: Node) -> str:

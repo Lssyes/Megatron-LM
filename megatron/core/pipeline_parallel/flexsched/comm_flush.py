@@ -4,12 +4,13 @@
 """攒批的 flush 判据。**整个项目里只有这一份**。
 
 运行时会把连续的通信节点攒成一批再发（一次 `batch_isend_irecv`，少开 p2p kernel）。
-死锁检查器（pass 5 `validate_comm`）必须按**完全相同**的规则去模拟，否则两边对
+死锁检查器（`validate_comm`）必须按**完全相同**的规则去模拟，否则两边对
 "哪些收发在同一批里"的理解不一致，检查器就会有假阳性。
 
 **这是一条硬契约，不是建议**：
 
-* pass 5 调本模块的 `should_flush`，不自己判。
+* `add_time`（算通信节点的时间）和 `validate_comm`（判死锁）都调本模块的
+  `collect_batch`，不自己切批、也不自己判。
 * **运行时（PR 6）必须调本模块的同一个 `should_flush`**，不许在运行时里另写一份、
   也不许照抄一份过去。
 * `tests/test_shared_flush_predicate.py` 把守这条：它断言检查器用的就是本模块里的
@@ -71,6 +72,42 @@ def should_flush(
     if next_node is None or not next_node.op.is_communication():
         return True
     return _is_consumed_by(node, next_compute, forward_only)
+
+
+def next_compute(nodes, start: int) -> Node | None:
+    """`nodes` 里从下标 `start` 起的第一个计算节点；没有就返回 `None`。
+
+    就是 `should_flush` 的第三个参数该传什么。它不一定是 `nodes[start]` —— 中间可能
+    还隔着别的通信节点。
+    """
+    for node in nodes[start:]:
+        if node.op.is_computation():
+            return node
+    return None
+
+
+def collect_batch(nodes, start: int, forward_only: bool):
+    """从 `nodes[start]` 开始攒一批，返回批内节点的**下标**列表。
+
+    `nodes[start]` 必须是通信节点（否则返回空列表）。攒到 `should_flush` 说该提交为止。
+
+    **批的切分和 flush 判据是同一件事**，所以放在同一个模块里，而且只有这一份：
+    `add_time`（算通信节点的时间）、`validate_comm`（判死锁）和运行时
+    （提交 `batch_isend_irecv`）都调它。三份各自切批就会漂移 —— 那正是决策表 4.7 和
+    zero-bubble 栽过的地方。
+    """
+    batch = []
+    position = start
+    while position < len(nodes):
+        node = nodes[position]
+        if not node.op.is_communication():
+            break
+        batch.append(position)
+        following = nodes[position + 1] if position + 1 < len(nodes) else None
+        if should_flush(node, following, next_compute(nodes, position + 1), forward_only):
+            break
+        position += 1
+    return batch
 
 
 def _is_consumed_by(node: Node, compute: Node | None, forward_only: bool) -> bool:

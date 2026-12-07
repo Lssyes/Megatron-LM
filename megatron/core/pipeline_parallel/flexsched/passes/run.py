@@ -23,19 +23,23 @@ from .timing import add_time
 def run_passes(plan: Plan, config: GraphConfig) -> Plan:
     """依次跑五个 pass，返回同一个 `plan`（原地补齐）。
 
-    顺序是定死的，每一步都依赖前一步：
+    顺序是定死的（决策表 4.12），每一步都依赖前一步：
 
     1. `pre_validate`：静态检查（漏做、重复、次序错、越界）。
     2. `add_peer_stage`：填 `recv_peer_stage` / `send_peer_stage`（顺带查依赖写错）。
-    3. `add_time`：离散事件模拟填时间（顺带查依赖环 / 不可达）。
-    4. `insert_comm_nodes`：插收发节点，配 `comm_pair_id`。
-    5. `validate_comm`：模拟配对消解（查通信死锁）。
+    3. `insert_comm_nodes`：插收发节点，配 `comm_pair_id`。
+    4. `add_time`：离散事件模拟填时间（顺带查依赖环 / 不可达）。
+    5. `validate_comm`：查接收的位置，再模拟配对消解（查通信死锁）。
+
+    **`add_time` 排在插收发节点之后**，于是它一视同仁地处理所有节点，通信节点有自己的
+    时长（取 `cost_comm`），链路代价不再是"边上的权重"。理由和 4.7 同一个：少一份重复
+    的计时模型，两份会漂移。
 
     任何一步不过都会抛异常，**不会返回一份"大概能用"的计划**。
     """
     pre_validate(plan)
     add_peer_stage(plan)
-    add_time(plan, config)
     insert_comm_nodes(plan)
+    add_time(plan, config)
     validate_comm(plan)
     return plan

@@ -132,7 +132,8 @@ class InsertCommNodesTest(unittest.TestCase):
                     sorted({n.comm_pair_id for n in comm}), list(range(expected_pairs))
                 )
                 for node in comm:
-                    # pass 3 在 pass 4 之前跑，所以通信节点没有时间；5、6 两个字段也不是它们的。
+                    # 本 pass 只插节点、不填时间：时间是 add_time 的活，它排在本 pass
+                    # 之后（决策表 4.12）。5、6 两个字段也不是通信节点的。
                     self.assertIsNone(node.start_time)
                     self.assertIsNone(node.end_time)
                     self.assertIsNone(node.recv_peer_stage)
