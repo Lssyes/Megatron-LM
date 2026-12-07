@@ -6,6 +6,12 @@
 **纯 Python，不依赖 torch。** 这件事是这一层唯一能在本机钉住的东西，而它正是 2026-12-07
 真机死锁的病根——所以它在这里，不在 `transport.py` 里。
 
+**本模块 import `..graph` 里的 `is_usable_int`，而这不破坏"不依赖 torch"**：
+`flexsched/__init__.py` 只 import `expander` / `graph` / `options` / `plan_io` / `registry` /
+`schedulers`，全是纯 Python；`runtime/__init__.py` **故意不 import `executor`**。
+**这一条不是推的，是钉住的**——`tests/test_pure_half_needs_no_torch.py` 在一个把 torch 变成
+不可 import 的子进程里逐个 import 这些模块，并且**先证明那个拦截器真的拦得住**。
+
 ## 一、那次死锁：步骤顺序一致，**组的顺序不一致**
 
 原来的热身是"对每个方向：先发后收"：
@@ -90,6 +96,8 @@ from __future__ import annotations
 
 from typing import Tuple
 
+from ..graph import is_usable_int
+
 #: 一次 post 是发还是收。
 SEND = "send"
 RECV = "recv"
@@ -126,7 +134,7 @@ def group_role(kind: str, pp_rank: int) -> str:
     """
     if kind not in (SEND, RECV):
         raise ValueError(f"kind 只能是 {SEND!r} 或 {RECV!r}，拿到 {kind!r}")
-    if isinstance(pp_rank, bool) or not isinstance(pp_rank, int):
+    if not is_usable_int(pp_rank):
         raise TypeError(f"pp_rank 必须是 int，拿到 {type(pp_rank).__name__}")
     if pp_rank < 0:
         raise ValueError(f"pp_rank 不能是负数，拿到 {pp_rank}")
@@ -143,7 +151,7 @@ def bootstrap_steps(pp_rank: int) -> Tuple[Tuple[str, bool], ...]:
     理由：槽位下标要稳定，否则"一条通道的两个端点在同一个槽位"这句话就没有意义，而那正是
     要守的不变量。
     """
-    if isinstance(pp_rank, bool) or not isinstance(pp_rank, int):
+    if not is_usable_int(pp_rank):
         raise TypeError(f"pp_rank 必须是 int，拿到 {type(pp_rank).__name__}")
     if pp_rank < 0:
         raise ValueError(f"pp_rank 不能是负数，拿到 {pp_rank}")

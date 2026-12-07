@@ -13,6 +13,12 @@
 **纯 Python，不依赖 torch**，所以名字这一半（也就是监工的解析器唯一依赖的那一半）本机完全
 测得到。
 
+**本模块 import `..graph` 里的 `is_usable_int`，而这不破坏"不依赖 torch"**：
+`flexsched/__init__.py` 只 import `expander` / `graph` / `options` / `plan_io` / `registry` /
+`schedulers`，全是纯 Python；`runtime/__init__.py` **故意不 import `executor`**。
+**这一条不是推的，是钉住的**——`tests/test_pure_half_needs_no_torch.py` 在一个把 torch 变成
+不可 import 的子进程里逐个 import 这些模块，并且**先证明那个拦截器真的拦得住**。
+
 ## 一、名字的格式（**这是契约**）
 
 每个 range 的名字**恰好三段**，`/` 分隔，全 ASCII，无空格：
@@ -143,6 +149,8 @@ from __future__ import annotations
 
 from typing import Dict, Tuple
 
+from ..graph import is_usable_int
+
 #: 前向计算，包住 `forward_step`。
 F = "F"
 #: 反向计算，包住 `backward_step`。
@@ -198,7 +206,7 @@ def range_name(op: str, stage: int, mb: int) -> str:
     if op not in RANGE_OPS:
         raise ValueError(f"没有这个 range op：{op!r}。只认 {list(RANGE_OPS)}")
     for label, value in (("stage", stage), ("mb", mb)):
-        if isinstance(value, bool) or not isinstance(value, int):
+        if not is_usable_int(value):
             raise TypeError(
                 f"{label} 必须是 int，拿到 {type(value).__name__}（{value!r}）："
                 f"名字里那一段要是十进制整数，解析器按 int() 读"
