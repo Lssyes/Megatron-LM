@@ -16,19 +16,38 @@
 消费某个 recv 的计算   **先等那个 recv 的 handle**，再算
 ====================  ====================================================
 
-时间模型（本次改造的核心，三句话）
------------------------------------
+时间模型（技术方案 12.3c 的性质 8 六条）
+----------------------------------------
 
-1. **post 不花本 stage 的时间，也不是会合点。** 一个通信节点的
-   `start_time` = 本 stage 走到它时的时刻；本 stage 的时间线**不因为它而前进**。
-   于是一段连续的通信节点**全部在同一时刻 post** —— 同一批内并发（决策表 4.11），
-   这条性质不变。
-2. **一次传输的到达时刻** = `max(两端各自 post 的时刻) + 这条链路的 cost_comm`。
-   数据要两端都 post 了才流得动，但那是**数据何时到**，不是**谁被挡住**。
-   一对收发的 `end_time` 就是这个到达时刻，**两边必然相同**；`start_time` 则各是各的
-   post 时刻，可以不同。
-3. **等待只发生在消费点。** 一个计算节点的开始时刻是三样的较大者：本 stage 空出来的
-   时刻、它的前驱结束的时刻、以及**它要消费的那个 `RECV_*` 的到达时刻**。
+====  ======================================================================
+条    内容
+====  ======================================================================
+1     每个节点都要有时间。
+2     **计算节点**时长 = `cost_f[stage]` / `cost_b[stage]`。
+3     **通信节点时长 = 0。** post 不占时间。
+4     通信节点不早于本 stage 前面最近的计算节点跑完（程序序）。
+5     **消费者的开始时间 >= 配对 `SEND_*` 的 `start` + `cost_comm[链路]`。**
+      `RECV_*` 的 `end` 现在只是"post 完"的时刻，不是数据到达的时刻。
+6     跨 stage：`start >= 前驱.end + cost_comm`。两种模型下都成立，当锚点用。
+====  ======================================================================
+
+**链路代价回到边上了**（12.3c 裁决：决策表 4.12 的后半句作废，前半句——pass 顺序、一视同仁、
+只有一份计时模型——仍然对）。12.3a 把依赖边搬到"`SEND_*` → 消费那个 `RECV_*` 的计算节点"，
+而**等的就是传输**，所以代价本来就在这条边上，不在节点上。
+
+**第 5 条为什么是 `SEND.start + cost_comm`，不是 `max(SEND.start, RECV.start) + cost_comm`**：
+rendezvous 协议下传输真正开始于两边都 post 之后，但 **eager 协议下发送方可以先把数据推出去**，
+只要接收方在 `t_s + c` 之前 post，数据仍可能在 `t_s + c` 到。取 `max` 对 eager 协议**过强**，
+会把一个物理上合法而且更快的实现判红。所以这是个**下界**：算得比它早是错（过于乐观），算得
+晚是合法（保守）。本模块算的就是满足全部下界的**最早**时刻。
+
+**post 开销定成 0，理由不是"`GraphConfig` 里没这个字段"**，而是形状不对：overlap-exp 实测的
+代价不是"每次 post 的固定开销"，而是**只要卡上有 NCCL kernel（含挂着等数据的接收）就持续付
+的约 10%**。把它建模成"节点时长"形状就错了；它的位置是 PR 8 的时间线对比（实测对预测的差），
+不是模型里的一个常数。**所以别为它留字段、留参数。**
+
+于是**本 stage 的时间线只被计算节点推进**，一段连续的通信节点全部在同一时刻 post、时长为 0
+—— 同一批内并发（决策表 4.11）这条性质仍然成立。
 
 依赖边挂在哪（12.3a，这条最容易写错）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -45,11 +64,12 @@
 
 本模块就是照后者写的，而且是**结构上**保证的：主循环里通信节点**无条件 post**（一个
 `continue`，不看对端），只有计算节点会被 `_compute_ready` 挡住；挡它的那一项是
-`recv.end_time`（到达时刻）。所以"对端迟迟不发"表现为**消费者**排不上，不会表现为
-**接收**排不上。`tests/test_add_time.py::NonBlockingPostTest` 把这条钉住。
+**配对 `SEND_*` 的 `start` 加链路耗时**（性质 8 第 5 条）。所以"对端迟迟不发"表现为
+**消费者**排不上，不会表现为**接收**排不上。
+`tests/test_add_time.py::NonBlockingPostTest` 把这条钉住。
 
-于是通信节点的 `end_time - start_time` **不再等于** `cost_comm`：它是"从 post 到到达"
-的跨度，里面含着等对端 post 的那一段。真正的链路耗时仍然只算一次。
+于是**链路耗时一次都不落在节点的时长上**：通信节点时长是 0，代价全在那条边上，而且每次
+传输只算一次。
 
 和改造前（阻塞模型）的差别
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -105,12 +125,16 @@ def add_time(plan: Plan, config: GraphConfig) -> Plan:
             while cursors[stage] < len(nodes):
                 node = nodes[cursors[stage]]
                 if node.op.is_communication():
-                    # post 不阻塞、也不花时间：记下 post 时刻就走，stage_free 不动。
+                    # post 不阻塞、时长为 0（性质 8 第 3 条）：记下时刻就走，
+                    # stage_free 不动。
                     node.start_time = stage_free[stage]
+                    node.end_time = node.start_time
                     cursors[stage] += 1
                     progressed = True
                     continue
-                ready = _compute_ready(node, plan, stage, cursors[stage], scheduled, recv_for)
+                ready = _compute_ready(
+                    node, plan, config, stage, cursors[stage], scheduled, recv_for, peer_at
+                )
                 if ready is None:
                     break
                 node.start_time = max(stage_free[stage], ready)
@@ -119,9 +143,7 @@ def add_time(plan: Plan, config: GraphConfig) -> Plan:
                 scheduled[node.key()] = node
                 cursors[stage] += 1
                 progressed = True
-        if _resolve_arrivals(plan, config, peer_at):
-            progressed = True
-        if _all_done(plan, cursors):
+        if _all_done(cursors, plan):
             return plan
         if not progressed:
             raise DependencyCycleError(
@@ -195,7 +217,7 @@ def _peer_index(plan: Plan):
 
 
 def _consumer_index(plan: Plan):
-    """`(stage, 计算节点的下标) → 它要消费的那个 `RECV_*``；没有就不在表里。
+    """`(stage, 计算节点的下标) → (它要消费的那个 `RECV_*`, 那个接收的位置)`。
 
     消费关系按决策表 4.8 定位：同 stage、同 `layer_group`、同 `mb`，`RECV_ACT` 配 `F`、
     `RECV_GRAD` 配 `BW`。
@@ -213,7 +235,7 @@ def _consumer_index(plan: Plan):
             elif node.op.is_computation():
                 found = recv_at.get((node.op, node.layer_group, node.mb))
                 if found is not None and found[0] < index:
-                    recv_for[(stage, index)] = found[1]
+                    recv_for[(stage, index)] = (found[1], (stage, found[0]))
     return recv_for
 
 
@@ -232,10 +254,11 @@ def _comm_cost(node, config: GraphConfig) -> float:
     return config.cost_comm[min(node.stage, node.comm_peer_stage)]
 
 
-def _compute_ready(node, plan: Plan, stage, index, scheduled, recv_for):
+def _compute_ready(node, plan: Plan, config, stage, index, scheduled, recv_for, peer_at):
     """计算节点能开始的最早时刻；还等不到就返回 `None`。
 
-    两个前提：前驱已经结束；要消费的那个接收**已经到达**（`end_time` 有值）。
+    两个下界：前驱已经结束（性质 8 第 6 条的来源）；**它要消费的那个 `RECV_*` 的配对
+    `SEND_*` 已经 post，再加一个链路耗时**（第 5 条）。
     """
     ready = 0.0
     prev_key = node.get_prev_key(plan.num_layer_groups)
@@ -244,53 +267,28 @@ def _compute_ready(node, plan: Plan, stage, index, scheduled, recv_for):
         if prev is None:
             return None
         ready = max(ready, prev.end_time)
-    recv = recv_for.get((stage, index))
-    if recv is not None:
-        if recv.end_time is None:
-            return None  # 对端还没 post，到达时刻还不知道
-        ready = max(ready, recv.end_time)
+    found = recv_for.get((stage, index))
+    if found is not None:
+        recv, recv_position = found
+        send_position = peer_at.get(recv_position)
+        if send_position is None:
+            raise PlanValidationError(
+                f"add_time：{locate(stage, index, node)} 要消费的 {recv.op.name}"
+                f"（comm_pair_id={recv.comm_pair_id}）配不上对端的发送：收发不配对。"
+                f"详细报告由 `validate_comm` 给出"
+            )
+        send = plan.stages[send_position[0]][send_position[1]]
+        if send.start_time is None:
+            return None  # 对端还没 post，传输还没开始
+        ready = max(ready, send.start_time + _comm_cost(recv, config))
     return ready
 
 
-def _resolve_arrivals(plan: Plan, config: GraphConfig, peer_at) -> bool:
-    """两端都 post 了的传输，算出到达时刻填进**两边**的 `end_time`。
-
-    到达时刻 = `max(两端 post 的时刻) + cost_comm`。两边取的是同样那两个数，所以一对
-    收发的 `end_time` 必然相同。
-    """
-    progressed = False
-    for stage, nodes in enumerate(plan.stages):
-        for index, node in enumerate(nodes):
-            if not node.op.is_communication():
-                continue
-            if node.start_time is None or node.end_time is not None:
-                continue
-            peer_position = peer_at.get((stage, index))
-            if peer_position is None:
-                raise PlanValidationError(
-                    f"add_time：{locate(stage, index, node)} 配不上对端"
-                    f"（comm_pair_id={node.comm_pair_id}）：收发不配对。"
-                    f"详细报告由 `validate_comm` 给出"
-                )
-            peer = plan.stages[peer_position[0]][peer_position[1]]
-            if peer.start_time is None:
-                continue  # 对端还没 post
-            arrival = max(node.start_time, peer.start_time) + _comm_cost(node, config)
-            node.end_time = arrival
-            peer.end_time = arrival
-            progressed = True
-    return progressed
-
-
-def _all_done(plan: Plan, cursors) -> bool:
-    """所有节点都排完了、而且每个通信节点的到达时刻也算出来了。"""
-    for stage, nodes in enumerate(plan.stages):
-        if cursors[stage] < len(nodes):
-            return False
-        for node in nodes:
-            if node.end_time is None:
-                return False
-    return True
+def _all_done(cursors, plan: Plan) -> bool:
+    """所有节点都排完了。通信节点在 post 的那一刻就拿到了时间，没有后补这一步。"""
+    return all(
+        cursors[stage] >= len(nodes) for stage, nodes in enumerate(plan.stages)
+    )
 
 
 def _stall_message(plan: Plan, cursors, scheduled, recv_for) -> str:
@@ -324,21 +322,33 @@ def _stall_message(plan: Plan, cursors, scheduled, recv_for) -> str:
 
 
 def _waiting_for(node, plan: Plan, stage, index, scheduled, recv_for, position_of) -> str:
-    recv = recv_for.get((stage, index))
-    if recv is not None and recv.end_time is None:
-        return (
-            f"在等它要消费的那个 {recv.op.name}（comm_pair_id={recv.comm_pair_id}）到达，"
-            f"而对端 stage {recv.comm_peer_stage} 还没 post 配对的发送"
-        )
+    """这个队首在等什么。**把所有没满足的下界都说出来**，不要只说第一个。
+
+    一个节点可能同时缺前驱和缺数据（例如前驱被删掉了，而对端也因此没 post）。只报一个
+    会把人指向错误的方向 —— 卡 003 的教训就是"报错要说得出是哪个节点"，这里是它的延伸：
+    **报错要说得出是哪一条下界没满足。**
+    """
+    reasons = []
+
     prev_key = node.get_prev_key(plan.num_layer_groups)
     if prev_key is None:
-        return "没有前驱（本不该卡住）"
-    if prev_key in scheduled:
-        return f"在等 {fmt_key(prev_key)}（它已经排完了，本不该卡住）"
-    if prev_key in position_of:
+        reasons.append("没有前驱")
+    elif prev_key in scheduled:
+        reasons.append(f"前驱 {fmt_key(prev_key)} 已经排完了（这一条本不该卡住）")
+    elif prev_key in position_of:
         prev_stage, prev_index = position_of[prev_key]
-        return (
+        reasons.append(
             f"在等前驱 {fmt_key(prev_key)}，它是 stage {prev_stage} 第 {prev_index} "
             f"个节点，也还没排上"
         )
-    return f"在等前驱 {fmt_key(prev_key)}，但计划里没有这个节点"
+    else:
+        reasons.append(f"在等前驱 {fmt_key(prev_key)}，但计划里没有这个节点")
+
+    found = recv_for.get((stage, index))
+    if found is not None:
+        recv, _ = found
+        reasons.append(
+            f"在等它要消费的那个 {recv.op.name}（comm_pair_id={recv.comm_pair_id}）的数据，"
+            f"而对端 stage {recv.comm_peer_stage} 还没 post 配对的发送"
+        )
+    return "；".join(reasons)

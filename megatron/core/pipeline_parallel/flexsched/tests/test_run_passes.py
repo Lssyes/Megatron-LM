@@ -25,10 +25,13 @@ class RunPassesTest(unittest.TestCase):
                 for stage, nodes in enumerate(plan.stages):
                     for node in nodes:
                         # 顺序改成"先插收发、再算时间"之后（决策表 4.12），
-                        # **通信节点也有时间**。
+                        # **通信节点也有时间**；非阻塞之后它们的时长是 0（12.3c 第 3 条）。
                         self.assertIsNotNone(node.start_time)
                         self.assertIsNotNone(node.end_time)
-                        self.assertGreater(node.end_time, node.start_time)
+                        if node.op.is_computation():
+                            self.assertGreater(node.end_time, node.start_time)
+                        else:
+                            self.assertEqual(node.end_time, node.start_time)
                         if not node.op.is_computation():
                             self.assertIsNotNone(node.comm_pair_id)
                             self.assertIsNotNone(node.comm_peer_stage)

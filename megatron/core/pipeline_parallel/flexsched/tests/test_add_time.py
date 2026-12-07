@@ -5,13 +5,18 @@
 它跑在 `insert_comm_nodes` **之后**（决策表 4.12），所以这里的正例都是"先插收发节点、
 再算时间"。
 
-模型照技术方案第十二章（非阻塞，决策表 1.4a）：post 不花本 stage 的时间、也不是会合点；
-一次传输的到达时刻 = `max(两端 post 时刻) + cost_comm`；**等待只发生在消费点**。
-所以：
+模型照技术方案 12.3c 的**性质 8 六条**（非阻塞，决策表 1.4a）：
 
-* 一对收发的 `end_time`（到达时刻）**两边相同**，`start_time`（各自 post 的时刻）可以不同；
-* 通信节点的 `end_time - start_time` **不是** `cost_comm`，而是"从 post 到到达"的跨度；
-* 本 stage 的时间线只被**计算节点**推进。
+1. 每个节点都要有时间；
+2. 计算节点时长 = `cost_f` / `cost_b`；
+3. **通信节点时长 = 0**（post 不占时间）；
+4. 通信节点不早于本 stage 前面最近的计算节点跑完；
+5. **消费者的开始时间 >= 配对 `SEND_*` 的 `start` + `cost_comm`**（链路代价在**边**上，
+   不在节点上；`RECV_*` 的 `end` 只是"post 完"）；
+6. 跨 stage：`start >= 前驱.end + cost_comm` —— 两种模型下都成立，当锚点用。
+
+第 5 条取的是 `SEND.start + c` 而不是 `max(SEND.start, RECV.start) + c`：后者对 eager
+协议过强。这是**下界**，算得比它早才算错。
 """
 
 from __future__ import annotations
@@ -63,28 +68,27 @@ class AddTimeTest(unittest.TestCase):
         add_time(plan, config)
         # stage 0 = [F, SEND_ACT, RECV_GRAD, BW]，stage 1 = [RECV_ACT, F, BW, SEND_GRAD]。
         #
-        # F(0) 0→1，于是 stage 0 的 SEND_ACT 和 RECV_GRAD 都在 1.0 post（post 不花时间）。
-        # stage 1 的 RECV_ACT 排在队首，0.0 就 post 了 —— **它不等任何人**（12.3a）。
-        # 激活这一对：到达 = max(post 1.0, post 0.0) + 0.5 = 1.5，两边 end 都是 1.5。
-        # F(1) 要等它，所以 1.5→2.5；BW(1) 2.5→4.5；SEND_GRAD 在 4.5 post。
-        # 梯度这一对：到达 = max(4.5, 1.0) + 0.5 = 5.0，两边 end 都是 5.0。
-        # BW(0) 要等它，所以 5.0→7.0。
+        # F(0) 0→1，于是 stage 0 的 SEND_ACT 和 RECV_GRAD 都在 1.0 post，**时长 0**。
+        # stage 1 的 RECV_ACT 在 0.0 post（它不等任何人），时长 0。
+        # F(1) 等的是"配对的 SEND_ACT 的 start + 0.5" = 1.0 + 0.5 = 1.5 → 1.5→2.5。
+        # BW(1) 2.5→4.5，SEND_GRAD 在 4.5 post。
+        # BW(0) 等的是 4.5 + 0.5 = 5.0 → 5.0→7.0。
         self.assertEqual(
             [(n.op.name, n.start_time, n.end_time) for n in plan.stages[0]],
             [
                 ("F", 0.0, 1.0),
-                ("SEND_ACT", 1.0, 1.5),
-                ("RECV_GRAD", 1.0, 5.0),
+                ("SEND_ACT", 1.0, 1.0),
+                ("RECV_GRAD", 1.0, 1.0),
                 ("BW", 5.0, 7.0),
             ],
         )
         self.assertEqual(
             [(n.op.name, n.start_time, n.end_time) for n in plan.stages[1]],
             [
-                ("RECV_ACT", 0.0, 1.5),
+                ("RECV_ACT", 0.0, 0.0),
                 ("F", 1.5, 2.5),
                 ("BW", 2.5, 4.5),
-                ("SEND_GRAD", 4.5, 5.0),
+                ("SEND_GRAD", 4.5, 4.5),
             ],
         )
 
@@ -103,36 +107,25 @@ class AddTimeTest(unittest.TestCase):
             [(1.5, 2.5), (2.5, 4.5)],
         )
 
-    def test_a_pair_arrives_at_the_same_instant_on_both_sides(self):
-        """一对收发的 `end_time`（到达时刻）必须两边相同；`start_time` 可以不同。
-
-        两边取的是同样那两个 post 时刻的较大者加同一个链路耗时，所以到达时刻必然相同。
-        post 时刻则各是各的 —— 谁先走到谁先挂上。
-        """
+    def test_communication_nodes_take_no_time_at_all(self):
+        """性质 8 第 3 条：通信节点时长 0。两端的 post 时刻各是各的，不要求相同。"""
         plan = prepared(4, 4)
-        config = fx.config_for(plan)
-        add_time(plan, config)
+        add_time(plan, fx.config_for(plan))
+        comm = [n for nodes in plan.stages for n in nodes if n.op.is_communication()]
+        self.assertTrue(comm)
+        for node in comm:
+            with self.subTest(op=node.op.name, mb=node.mb, stage=node.stage):
+                self.assertEqual(node.start_time, node.end_time)
+        # 真的存在两端 post 时刻不同的传输，否则这条等于没测到那一半。
         pairs = {}
-        for stage, nodes in enumerate(plan.stages):
+        for nodes in plan.stages:
             for node in nodes:
                 if node.op.is_communication():
-                    pairs.setdefault(node.comm_pair_id, []).append((stage, node))
-        self.assertTrue(pairs)
-        differing_starts = 0
-        for pair_id, members in sorted(pairs.items()):
-            with self.subTest(comm_pair_id=pair_id):
-                self.assertEqual(len(members), 2)
-                (stage_a, node_a), (stage_b, node_b) = members
-                self.assertEqual(node_a.end_time, node_b.end_time)
-                link = config.cost_comm[min(stage_a, stage_b)]
-                self.assertAlmostEqual(
-                    node_a.end_time,
-                    max(node_a.start_time, node_b.start_time) + link,
-                )
-                if node_a.start_time != node_b.start_time:
-                    differing_starts += 1
-        # 真的存在两端 post 时刻不同的传输，否则这条测试等于没测到那一半。
-        self.assertGreater(differing_starts, 0)
+                    pairs.setdefault(node.comm_pair_id, []).append(node)
+        differing = sum(
+            1 for members in pairs.values() if members[0].start_time != members[1].start_time
+        )
+        self.assertGreater(differing, 0)
 
     def test_per_stage_costs_are_used(self):
         plan = prepared(2, 1)
@@ -149,8 +142,8 @@ class AddTimeTest(unittest.TestCase):
         self.assertEqual(fx.find(plan, 1, OpType.BW, 0).end_time, 31.0)
         self.assertEqual(fx.find(plan, 0, OpType.BW, 0).end_time, 33.0)
 
-    def test_the_link_cost_is_charged_once_per_transfer(self):
-        """链路耗时只算一次，而且算在"到达"上，不是算成节点的时长。"""
+    def test_the_link_cost_rides_the_send_to_consumer_edge(self):
+        """性质 8 第 5 条：链路代价在 `SEND → 消费者` 这条**边**上，不在节点上。"""
         plan = prepared(4, 4)
         config = GraphConfig(
             num_stages=4,
@@ -161,21 +154,20 @@ class AddTimeTest(unittest.TestCase):
             num_layer_groups=4,
         )
         add_time(plan, config)
+        checked = 0
         for stage, nodes in enumerate(plan.stages):
-            for node in nodes:
-                if not node.op.is_communication():
+            for position, node in enumerate(nodes):
+                if not node.op.is_recv():
                     continue
-                link = min(stage, node.comm_peer_stage)
-                peer = self._peer_of(plan, node)
+                send = self._peer_of(plan, node)
+                consumer = nodes[position + 1]
+                link = config.cost_comm[min(stage, node.comm_peer_stage)]
                 with self.subTest(stage=stage, op=node.op.name, mb=node.mb):
-                    self.assertAlmostEqual(
-                        node.end_time,
-                        max(node.start_time, peer.start_time) + config.cost_comm[link],
-                    )
-                    # 到达不早于本端 post 加链路耗时；"多出来的"只能是等对端 post。
                     self.assertGreaterEqual(
-                        node.end_time, node.start_time + config.cost_comm[link] - 1e-9
+                        consumer.start_time, send.start_time + link - 1e-9
                     )
+                    checked += 1
+        self.assertGreater(checked, 0)
 
     @staticmethod
     def _peer_of(plan, node):
@@ -189,16 +181,8 @@ class AddTimeTest(unittest.TestCase):
                     return candidate
         raise AssertionError(f"找不到 comm_pair_id={node.comm_pair_id} 的对端")
 
-    def test_all_shapes_are_fully_scheduled_and_consistent(self):
-        """九种形状的不变量。非阻塞模型下要分清三件事：
-
-        * **计算节点**占着本 stage 的时间线：时长等于 cost，而且同一个 stage 上的计算
-          节点首尾相接、不重叠。
-        * **通信节点不占本 stage 的时间线**：它的 `start_time`（post 时刻）就是本 stage
-          上它前面那个计算节点的结束时刻（队首就是 0），所以一段连续的通信节点全部在同
-          一时刻 post —— **同一批内并发**。
-        * **等待在消费点**：消费某个接收的计算节点，开始时刻不早于那个接收的到达时刻。
-        """
+    def test_all_shapes_satisfy_property_eight(self):
+        """九种形状逐条核性质 8 的六条（技术方案 12.3c）。"""
         for num_stages, num_microbatches in SHAPES:
             with self.subTest(num_stages=num_stages, num_microbatches=num_microbatches):
                 plan = prepared(num_stages, num_microbatches)
@@ -206,10 +190,12 @@ class AddTimeTest(unittest.TestCase):
                 self.assertIs(add_time(plan, config), plan)
                 for stage, nodes in enumerate(plan.stages):
                     compute_end = 0.0
-                    for index, node in enumerate(nodes):
+                    for node in nodes:
+                        # 第 1 条：每个节点都要有时间。
                         self.assertIsNotNone(node.start_time)
                         self.assertIsNotNone(node.end_time)
                         if node.op.is_computation():
+                            # 第 2 条：计算节点的时长。
                             cost = (
                                 config.cost_f[stage]
                                 if node.op is OpType.F
@@ -220,35 +206,46 @@ class AddTimeTest(unittest.TestCase):
                             self.assertGreaterEqual(node.start_time, compute_end)
                             compute_end = node.end_time
                         else:
-                            # post 时刻 = 本 stage 上它前面那个计算节点的结束时刻。
+                            # 第 3 条：通信节点时长 0。
+                            self.assertEqual(node.start_time, node.end_time)
+                            # 第 4 条：不早于本 stage 前面最近的计算节点跑完。
                             self.assertEqual(node.start_time, compute_end)
-                            # 到达不早于 post 加链路耗时。
-                            link = config.cost_comm[min(stage, node.comm_peer_stage)]
-                            self.assertGreaterEqual(
-                                node.end_time, node.start_time + link - 1e-9
-                            )
-                    # 同一段连续的通信节点，post 时刻全都一样（批内并发）。
+                    # 同一段连续的通信节点，post 时刻全都一样（批内并发，决策表 4.11）。
                     for group in _groups(nodes):
-                        starts = {nodes[i].start_time for i in group}
-                        self.assertEqual(len(starts), 1)
-                # 等待发生在消费点：消费者不早于它那个接收的到达时刻。
-                for stage, nodes in enumerate(plan.stages):
-                    arrival = {}
+                        self.assertEqual(len({nodes[i].start_time for i in group}), 1)
+
+                sends = {}
+                for nodes in plan.stages:
                     for node in nodes:
+                        if node.op.is_send():
+                            sends[node.comm_pair_id] = node
+                for stage, nodes in enumerate(plan.stages):
+                    recv_before = {}
+                    for position, node in enumerate(nodes):
                         if node.op.is_recv():
                             consumer = OpType.F if node.op is OpType.RECV_ACT else OpType.BW
-                            arrival[(consumer, node.layer_group, node.mb)] = node.end_time
-                    for node in nodes:
+                            recv_before[(consumer, node.layer_group, node.mb)] = node
+                            continue
                         if not node.op.is_computation():
                             continue
-                        wanted = arrival.get((node.op, node.layer_group, node.mb))
-                        if wanted is not None:
-                            self.assertGreaterEqual(node.start_time, wanted - 1e-9)
+                        # 第 5 条：消费者 >= 配对 SEND 的 start + cost_comm（下界）。
+                        recv = recv_before.get((node.op, node.layer_group, node.mb))
+                        if recv is not None:
+                            send = sends[recv.comm_pair_id]
+                            link = config.cost_comm[min(stage, recv.comm_peer_stage)]
+                            self.assertGreaterEqual(
+                                node.start_time, send.start_time + link - 1e-9
+                            )
+                        # 第 6 条（与模型无关的锚点）：跨 stage 时
+                        # start >= 前驱.end + cost_comm。
                         prev_key = node.get_prev_key(plan.num_layer_groups)
                         if prev_key is None:
                             continue
                         prev = self._find_key(plan, prev_key)
-                        self.assertGreaterEqual(node.start_time, prev.end_time - 1e-9)
+                        bound = prev.end_time
+                        if prev.stage != stage:
+                            bound += config.cost_comm[min(prev.stage, stage)]
+                        self.assertGreaterEqual(node.start_time, bound - 1e-9)
 
     @staticmethod
     def _find_key(plan, key):
@@ -298,9 +295,13 @@ class NonBlockingPostTest(unittest.TestCase):
             plan.stages[1].insert(offset, recv)
         config = fx.config_for(plan)
         self.assertIs(add_time(plan, config), plan)
-        # 所有接收都在 0 时刻 post（它们在队首、连成一段），而到达时刻各不相同。
+        # 所有接收都在 0 时刻 post（它们在队首、连成一段），而且时长都是 0 ——
+        # 它们不等任何人，等的是后面那些消费者。
         self.assertEqual({r.start_time for r in recvs}, {0.0})
-        self.assertEqual(len({r.end_time for r in recvs}), len(recvs))
+        self.assertEqual({r.end_time for r in recvs}, {0.0})
+        # 消费者仍然被各自的 SEND 挡着，所以它们的开始时刻是分散的。
+        consumers = [n for n in plan.stages[1] if n.op is OpType.F]
+        self.assertEqual(len({n.start_time for n in consumers}), len(consumers))
 
     def test_a_posted_recv_never_stalls_the_cursor(self):
         # 对端那一段永远发不出来时，卡住的必须是消费者，而且报错要点到接收和对端 stage。
@@ -320,7 +321,8 @@ class NonBlockingPostTest(unittest.TestCase):
         # 一个在等某个接收到达（消费点），一个在等前驱。
         self.assertIn("在等它要消费的那个 RECV_GRAD", message)
         self.assertIn("还没 post 配对的发送", message)
-        self.assertIn("在等前驱 NodeKey(op=F, layer_group=0, mb=0)", message)
+        # stage 1 那个 F 的前驱被删了，报错要把"前驱不在计划里"也说出来。
+        self.assertIn("NodeKey(op=F, layer_group=0, mb=0)", message)
         for stuck in ("op=BW, mb=0, layer_group=0", "op=F, mb=0, layer_group=1"):
             self.assertIn(stuck, message)
         # 报错里不该出现"卡在某个 SEND_*/RECV_* 节点上"这种说法。
@@ -389,11 +391,29 @@ class AddTimeNegativeTest(unittest.TestCase):
             add_time(plan, fx.config_for(plan))
         self.assertIn("指着自己", str(caught.exception))
 
-    def test_a_send_whose_recv_was_deleted(self):
-        # 对端不在计划里：add_time 现在排在 pass 5 前面，所以它先撞上，要说得清楚。
+    def test_a_deleted_recv_is_validate_comms_business_not_this_pass(self):
+        """接收被删掉：`add_time` **不**报，`validate_comm` 报。
+
+        非阻塞模型下，等待挂在"消费者等配对的 SEND"这条边上。接收被删掉，消费者就不再
+        等任何人 —— 算出来的时间只是偏乐观，不是算不出来。这个结构缺口是
+        `validate_comm` 的配对检查的活（12.3b 第 1、3 条），本 pass 不替它报，免得同一件
+        事有两处说法。
+        """
         plan = prepared(2, 1)
         victim = next(n for n in plan.stages[1] if n.op is OpType.RECV_ACT)
         plan.stages[1].remove(victim)
+        self.assertIs(add_time(plan, fx.config_for(plan)), plan)
+        from flexsched.passes import validate_comm
+
+        with self.assertRaises(PlanValidationError) as caught:
+            validate_comm(plan)
+        self.assertIn(f"comm_pair_id={victim.comm_pair_id}", str(caught.exception))
+
+    def test_a_recv_whose_send_was_deleted_is_refused_here(self):
+        """但"接收还在、配对的发送没了"这一条本 pass 必须报：它算不出那条下界。"""
+        plan = prepared(2, 1)
+        victim = next(n for n in plan.stages[0] if n.op is OpType.SEND_ACT)
+        plan.stages[0].remove(victim)
         with self.assertRaises(PlanValidationError) as caught:
             add_time(plan, fx.config_for(plan))
         message = str(caught.exception)
