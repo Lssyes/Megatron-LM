@@ -91,10 +91,49 @@ def makespan(num_stages, num_microbatches, delta, cost_f, cost_b, cost_comm) -> 
         cost_comm=tuple([cost_comm] * (num_stages - 1)),
         num_layer_groups=num_stages,
     )
-    plan = P.run_pipeline(
-        F.canonical_delta_plan(num_stages, num_microbatches, delta), config
+    # 前三个 pass 与代价无关，已经在 `_prepared_plan` 里跑过；这里**只跑 `add_time`**。
+    # 也不跑 pass 5：它是纯检查、对时间没有贡献，而这里要的只是 makespan
+    # （正确性由别的测试文件管，不靠这里顺手跑一遍）。
+    plan = P.run_pass(
+        "add_time", _prepared_plan(num_stages, num_microbatches, delta), config
     )
     return max(node.end_time for seq in plan.stages for node in seq)
+
+
+#: `(S, m, δ)` → 已经过完「与代价无关的那几个 pass」的计划。见 `_prepared_plan`。
+_PREPARED = {}
+
+#: `(S, m, ratio, b_over_f, δ_slow, δ_fast)` → 预测增益。见 `predicted_gain_from_ratio`。
+_GAIN_CACHE = {}
+
+
+def _prepared_plan(num_stages, num_microbatches, delta):
+    """铺好计划并跑完**与代价无关**的那几个 pass，然后每次用的时候深拷贝一份。
+
+    `pre_validate` / `add_peer_stage` / `insert_comm_nodes` **一个字都不看 cost**——它们只按
+    `layer_group` 推依赖、插收发。只有 `add_time` 用 `GraphConfig`。所以扫比值的时候把前三个
+    hoist 出循环，内层只跑 `add_time`。
+
+    这不是「少跑了检查」：那三个 pass 对同一个 `(S, m, δ)` 每次都给出同一份计划，跑一次和
+    跑五百次结果一样；而它们**该报的错**由别的测试文件在它们自己的夹具上报。
+    """
+    import copy
+
+    key = (num_stages, num_microbatches, delta)
+    if key not in _PREPARED:
+        # 用一组任意的正代价把前三个 pass 过完——它们不看这些数。
+        config = GraphConfig(
+            num_stages=num_stages,
+            num_microbatches=num_microbatches,
+            cost_f=tuple([1.0] * num_stages),
+            cost_b=tuple([1.0] * num_stages),
+            cost_comm=tuple([1.0] * (num_stages - 1)),
+            num_layer_groups=num_stages,
+        )
+        plan = F.canonical_delta_plan(num_stages, num_microbatches, delta)
+        plan = P.run_pipeline(plan, config, upto="insert_comm_nodes")
+        _PREPARED[key] = plan
+    return copy.deepcopy(_PREPARED[key])
 
 
 def predicted_gain(
@@ -110,6 +149,35 @@ def predicted_gain(
     slow = makespan(num_stages, num_microbatches, delta_slow, cost_f, cost_b, cost_comm)
     fast = makespan(num_stages, num_microbatches, delta_fast, cost_f, cost_b, cost_comm)
     return (slow - fast) / slow
+
+
+def predicted_gain_from_ratio(
+    num_stages,
+    num_microbatches,
+    ratio,
+    b_over_f: float = 2.0,
+    delta_slow: int = 2,
+    delta_fast: int = 3,
+) -> float:
+    """按比值算预测增益，**带缓存**。
+
+    缓存的键里**没有噪声底**，这是关键：增益只取决于 `(S, m, ratio, b/f, 两个 δ)`，
+    **噪声底只进那个比较**（`增益 >= 门槛`）。所以同一组格在不同噪声底下重扫一遍是免费的，
+    而「同一组格在两个噪声底下的分类」正是卡 007 加进来的那批测试要反复做的事。
+    """
+    key = (num_stages, num_microbatches, round(ratio, 12), b_over_f, delta_slow, delta_fast)
+    if key not in _GAIN_CACHE:
+        cost_f, cost_b, cost_comm = costs_from_ratio(ratio, b_over_f=b_over_f)
+        _GAIN_CACHE[key] = predicted_gain(
+            num_stages,
+            num_microbatches,
+            cost_f,
+            cost_b,
+            cost_comm,
+            delta_slow=delta_slow,
+            delta_fast=delta_fast,
+        )
+    return _GAIN_CACHE[key]
 
 
 def gate(
@@ -141,17 +209,44 @@ def gate(
 def gate_from_ratio(
     num_stages, num_microbatches, ratio, b_over_f: float = 2.0, noise_floor: float = None
 ):
-    """按比值调闸，`gpu` 把 `cost_comm` 量回来之后直接用这个。"""
-    cost_f, cost_b, cost_comm = costs_from_ratio(ratio, b_over_f=b_over_f)
-    return gate(
-        num_stages, num_microbatches, cost_f, cost_b, cost_comm, noise_floor=noise_floor
+    """按比值调闸，`gpu` 把 `cost_comm` 量回来之后直接用这个。
+
+    走 `predicted_gain_from_ratio`（带缓存），所以同一个格在不同噪声底下重扫是免费的。
+    """
+    gain = predicted_gain_from_ratio(
+        num_stages, num_microbatches, ratio, b_over_f=b_over_f
     )
+    return gain, gain >= gate_threshold(noise_floor)
 
 
-#: 扫比值用的步长和上界。带比这个步长还窄的话会被漏掉——这是已知的分辨率限制，
-#: 不是「不会漏」。
+#: 扫比值用的步长和上界。带比步长还窄的话会被漏掉——这是已知的分辨率限制，不是「不会漏」。
+#:
+#: **两段步长**：所有已观察到的结构（覆盖边界、峰、各个带的上下沿）都落在
+#: `[0.5, FINE_HI]` 内，再往上增益已经走平（趋向渐近值）。所以细扫前一段、粗扫后一段，
+#: 把一次冷扫从 470 个点降到约 130 个——**裁判套的价值在于便宜到可以每次都跑**，
+#: 几分钟的套件会开始被跳过，而被跳过的检查等于不存在。
+#:
+#: ⚠️ 「后一段已经走平」是**假设**，所以它有一条测试把守
+#: （`test_the_coarse_region_really_is_flat`）：哪天某个格在粗扫段长出结构，那条会红，
+#: 而**该改的是这里的分段，不是那条测试**。
 SCAN_STEP = 0.05
+SCAN_COARSE_STEP = 0.5
+FINE_HI = 5.0
 SCAN_HI = 24.0
+
+
+def _scan_ratios(hi: float):
+    """要扫的那串比值：`[0.5, FINE_HI]` 细、`(FINE_HI, hi]` 粗。"""
+    out = []
+    ratio = EAGER_COVERAGE_RATIO
+    while ratio <= min(FINE_HI, hi) + 1e-9:
+        out.append(round(ratio, 10))
+        ratio += SCAN_STEP
+    ratio = min(FINE_HI, hi) + SCAN_COARSE_STEP
+    while ratio <= hi + 1e-9:
+        out.append(round(ratio, 10))
+        ratio += SCAN_COARSE_STEP
+    return out
 
 
 def measurable_ratio_window(
@@ -178,35 +273,40 @@ def measurable_ratio_window(
     所以**改成扫**：按 `SCAN_STEP` 走一遍，取第一个和最后一个过闸的点，并报它中间有没有
     断开。代价是分辨率——比步长还窄的带会被漏掉，这一条写在上面。
     """
-    passing = []
-    steps = int(round((hi - EAGER_COVERAGE_RATIO) / SCAN_STEP)) + 1
-    for i in range(steps):
-        ratio = EAGER_COVERAGE_RATIO + i * SCAN_STEP
-        if gate_from_ratio(
+    ratios = _scan_ratios(hi)
+    verdicts = [
+        gate_from_ratio(
             num_stages, num_microbatches, ratio, b_over_f, noise_floor=noise_floor
-        )[1]:
-            passing.append(ratio)
+        )[1]
+        for ratio in ratios
+    ]
+    passing = [ratio for ratio, ok in zip(ratios, verdicts) if ok]
     if not passing:
         return None
-    lo, top = passing[0], passing[-1]
-    expected = int(round((top - lo) / SCAN_STEP)) + 1
-    contiguous = len(passing) == expected
+    first = verdicts.index(True)
+    last = len(verdicts) - 1 - verdicts[::-1].index(True)
+    contiguous = all(verdicts[first : last + 1])
+    lo, top = ratios[first], ratios[last]
 
-    # 扫只给到步长的精度（下沿会被向上取到格点）。所以**扫出结构、再在已知的那一格里二分
-    # 求精度**：二分的前提「这一格内有且只有一次穿越」由扫描本身保证，不是假设全局单调。
-    def _refine(low, high):
+    # 扫只给到步长的精度。所以**扫出结构、再在已知的那一格里二分求精度**：二分的前提
+    # 「这一格内有且只有一次穿越」由扫描本身保证，**不是**假设全局单调（决策表 3.14）。
+    def _edge(low, high, want_high: bool):
         for _ in range(20):
             mid = (low + high) / 2.0
-            if gate_from_ratio(
+            ok = gate_from_ratio(
                 num_stages, num_microbatches, mid, b_over_f, noise_floor=noise_floor
-            )[1]:
+            )[1]
+            if ok == want_high:
                 high = mid
             else:
                 low = mid
-        return high
+        return high if want_high else low
 
-    if lo > EAGER_COVERAGE_RATIO:
-        lo = _refine(max(EAGER_COVERAGE_RATIO, lo - SCAN_STEP), lo)
+    if first > 0:
+        lo = _edge(ratios[first - 1], lo, want_high=True)
+    if last + 1 < len(ratios):
+        # 上沿也要求精度：粗扫段的步长是 0.5，不求精就会把上沿报粗半格。
+        top = _edge(top, ratios[last + 1], want_high=False)
     return lo, top, contiguous
 
 
