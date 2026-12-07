@@ -477,7 +477,12 @@ class WhatTheRangesWrapTest(unittest.TestCase):
                 self.assertEqual(len(hits[0]), 1, "计算的 range 里只许有那一次调用")
 
     def test_the_post_ranges_wrap_exactly_the_post_call(self) -> None:
-        """`POST_*` 只包住 `isend` / `irecv` 那一次调用本身，所以时长应当 ≈0（12.3c）。"""
+        """`POST_*` 只包住 `isend` / `irecv` 那一次调用本身。
+
+        ⚠️ 这句原来写"所以时长应当 ≈0"——那是错的（实测中位 ~116 µs，见
+        `TheExpectedMagnitudesCarryProvenanceTest`）。本条断言的是 range **包住什么**，
+        和它**多长**无关。
+        """
         posts = [
             body
             for arg, body in self.blocks
