@@ -14,3 +14,18 @@
 许可证与归属见本目录 ``LICENSE-NOTICE.md``；对上游已有文件的改动逐条记在本
 目录 ``上游改动清单.md``。
 """
+
+from .graph import GraphConfig, Node, NodeKey, OpType, Plan
+from .plan_io import plan_from_jsonl, plan_to_jsonl, read_plan, write_plan
+
+__all__ = [
+    "GraphConfig",
+    "Node",
+    "NodeKey",
+    "OpType",
+    "Plan",
+    "plan_from_jsonl",
+    "plan_to_jsonl",
+    "read_plan",
+    "write_plan",
+]
