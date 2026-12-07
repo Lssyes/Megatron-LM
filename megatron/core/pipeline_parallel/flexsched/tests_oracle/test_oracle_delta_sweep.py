@@ -46,6 +46,27 @@ def _grid():
                 yield num_stages, num_microbatches, delta
 
 
+def _old_model_batch(nodes, start: int) -> list:
+    """旧模型里"一批"是哪些下标：从 `start` 起连续的一段通信节点。
+
+    ⚠️ **这是作废模型的一部分，所以它留在本文件里，不进 `oracle_fixtures`。**
+    它原来是 `oracle_fixtures.oracle_batch_indices`，那边还同时被一条和
+    `comm_flush.collect_batch` 的交叉对账用着。那条对账随 `comm_flush` 一起删了——
+    **一个没有消费者的谓词，它的交叉对账不是 4.14 的实例，只是它的外观**，而留着会被读成
+    "这一块是被双重核过的"。于是这个函数只剩本文件这一个用处，而按
+    `TestTheSweepWouldGoRedIfDeltaStillBroke` 自己定的规矩（"刻画已作废旧模型的东西不放进
+    `oracle_fixtures`，留在正式判定里会被下一个人当成现行口径"），它就该搬到这里。
+
+    `start` 指在计算节点上时返回空列表（那里不起批）。
+    """
+    out = []
+    k = start
+    while k < len(nodes) and nodes[k].op.is_communication():
+        out.append(k)
+        k += 1
+    return out
+
+
 class TestTheSweepWouldGoRedIfDeltaStillBroke(unittest.TestCase):
     """**第 1 步**：证明这套扫描会咬人。先有这一条，「全部通过」才算证据。
 
@@ -78,7 +99,7 @@ class TestTheSweepWouldGoRedIfDeltaStillBroke(unittest.TestCase):
                     ptr[s] += 1
                     changed = True
             batches = [
-                [(s, k) for k in F.oracle_batch_indices(plan.stages[s], ptr[s])]
+                [(s, k) for k in _old_model_batch(plan.stages[s], ptr[s])]
                 for s in range(num)
             ]
             posted = set()

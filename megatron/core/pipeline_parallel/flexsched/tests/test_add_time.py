@@ -24,7 +24,6 @@ from __future__ import annotations
 import unittest
 
 import plan_fixtures as fx
-from flexsched import comm_flush
 from flexsched.graph import GraphConfig, OpType
 from flexsched.passes import (
     add_peer_stage,
@@ -63,13 +62,17 @@ def _groups(nodes):
     哪些节点算作一组去看，不影响被测的时间。那个 0 本身是一个**有界的建模选择**
     （偏差界见 `runtime/marks.py` 第 6 节）。
 
-    这里仍按 `comm_flush.collect_batch` 分组，只是为了保留这个测试原来的分组单位。
+    分组改成本地的"一段连续通信节点算一组"（原来调 `comm_flush.collect_batch`，而那个模块
+    已随本卡删掉）。**换掉它不影响这个文件任何一条断言**，因为上面那条理由：时间和分组无关。
     """
     groups = []
     index = 0
     while index < len(nodes):
         if nodes[index].op.is_communication():
-            members = comm_flush.collect_batch(nodes, index, False)
+            end = index
+            while end < len(nodes) and nodes[end].op.is_communication():
+                end += 1
+            members = list(range(index, end))
         else:
             members = [index]
         groups.append(members)
