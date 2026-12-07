@@ -28,6 +28,7 @@ import importlib
 import pkgutil
 import unittest
 
+import oracle_assert as A
 import oracle_fixtures as F
 import oracle_passes as P
 
@@ -59,27 +60,67 @@ def find_peak_symbols():
     return found, scanned
 
 
-class TestPeakAgainstTheImplementation(unittest.TestCase):
-    """判定 1 的后半：和**实现报的**峰值对账。"""
+def _impl_peaks():
+    """实现报峰值的那个函数；没有就返回 `None`。按名字找，不读函数体。"""
+    try:
+        module = importlib.import_module("flexsched.passes")
+    except Exception:
+        return None
+    return getattr(module, "in_flight_activation_peaks", None)
 
-    def test_the_implementation_reports_an_inflight_peak(self):
-        found, scanned = find_peak_symbols()
-        if not found:
-            raise unittest.SkipTest(
-                "包里还没有「在飞激活峰值」那类符号（按名字扫了 %d 个模块，关键词 %s）。\n"
-                "**这条 skip 的原因是功能还没落地，不是实现错了**：12.4 说这条检查放 pass 1 "
-                "还是 pass 4 由 `impl-a` 定并写进接口文档（只能一处），现在还没定。\n"
-                "落地之后这条要改成真的对账：拿实现报的峰值和 `oracle_inflight_peak` 比。\n"
-                "裁判自己那份推法**已经验过**（见 test_oracle_fixtures_selfcheck 里"
-                "「峰值 == 启动数」那两条），所以对账的一边已经就位。"
-                % (scanned, ", ".join(PEAK_NAME_HINTS))
+
+class TestPeakAgainstTheImplementation(unittest.TestCase):
+    """判定 1 的后半：和**实现报的**峰值逐项对账 —— 两份独立推导。
+
+    裁判这一份只从 12.4 那句物理推（`F` 存一份、`BW` 消一份），**没读实现怎么算的**
+    （决策表 4.14：import 它、调它、比输出可以）。
+
+    这条测试上一轮是 skip，skip 消息里写着「包里还没有这个符号；一旦出现，这条会**失败**
+    而不是继续 skip」。符号出现了，它就失败了，于是被升级成了现在这样——那正是它被设计成
+    失败而非 skip 的用意（决策表 4.20：skip 会留在那里再没人取下来）。
+    """
+
+    def setUp(self):
+        self.impl = _impl_peaks()
+        if self.impl is None:
+            found, scanned = find_peak_symbols()
+            self.fail(
+                "没找到 `flexsched.passes.in_flight_activation_peaks`。"
+                "按名字扫了 %d 个模块，像是报峰值的符号有：%s。\n"
+                "如果实现换了名字，改这里的名字即可；**不要把这条退回 skip**。"
+                % (scanned, found or "（无）")
             )
-        self.fail(
-            "包里出现了这些像是报峰值的符号：%s。\n"
-            "**这不是实现的错，是这条测试该升级了**：请把它改成真的对账——\n"
-            "拿实现报的每个 stage 的峰值和 `oracle_fixtures.oracle_inflight_peak(plan)` 逐项比。\n"
-            "（故意写成失败而不是静默跳过：一条永远 skip 的测试等于没有测试。）" % found
-        )
+
+    def test_peaks_agree_on_1f1b_plans(self):
+        for num_stages, num_microbatches in [(s, m) for s in (1, 2, 4) for m in (1, 2, 8)]:
+            plan = F.canonical_compute_plan(num_stages, num_microbatches)
+            with self.subTest(S=num_stages, M=num_microbatches):
+                self.assertEqual(
+                    list(F.oracle_inflight_peak(plan)), list(self.impl(plan))
+                )
+
+    def test_peaks_agree_on_delta_plans(self):
+        """δ 越大峰值越高，所以这组才真的在比数值，而不是比一串相同的小整数。"""
+        for num_stages in (2, 3, 4):
+            for delta in (1, 2, 3, 5, 8):
+                num_microbatches = F.min_microbatches_for_delta(num_stages, delta) + 2
+                plan = F.canonical_delta_plan(num_stages, num_microbatches, delta)
+                with self.subTest(S=num_stages, delta=delta, M=num_microbatches):
+                    self.assertEqual(
+                        list(F.oracle_inflight_peak(plan)), list(self.impl(plan))
+                    )
+
+    def test_peaks_agree_after_the_passes_have_run(self):
+        """插完收发节点之后也要一致 —— 通信节点不该影响在飞激活数。"""
+        if P.MISSING:
+            raise unittest.SkipTest(P.why_missing())
+        for num_stages, num_microbatches in ((2, 4), (4, 8)):
+            config = F.make_config(num_stages, num_microbatches)
+            out = P.run_pipeline(
+                F.canonical_compute_plan(num_stages, num_microbatches), config
+            )
+            with self.subTest(S=num_stages, M=num_microbatches):
+                self.assertEqual(list(F.oracle_inflight_peak(out)), list(self.impl(out)))
 
 
 class TestNoCeilingMeansReportOnly(unittest.TestCase):
@@ -119,19 +160,70 @@ class TestNoCeilingMeansReportOnly(unittest.TestCase):
 
 
 class TestCeilingEnforcement(unittest.TestCase):
-    """判定 2：声明了上限 → 越界必须被拦住。**这条路还没通。**"""
+    """判定 2：声明了上限 → 越界必须被拦住；没越界必须放行。
 
-    def test_declared_ceiling_is_enforced(self):
-        raise unittest.SkipTest(
-            "第一版「计划文件声明在飞激活上限」这条路还没放通，所以这条判定现在跑不了。\n"
-            "**红/skip 的原因是路没通，不是实现错了**（卡 004 第 4 件的边界）：\n"
-            "  * 上限要从计划文件进来，那一层归 `impl-c`，它还停着；\n"
-            "  * `GraphConfig` 里也没有这个字段（第一版本来就不该有——12.4 说上限是\n"
-            "    「计划文件可以声明」的，不是规模参数）。\n"
-            "路通了之后这条要断言两件：声明的上限小于真实峰值时**必须报错**，而且报错里\n"
-            "要说出是哪个 stage、峰值多少、上限多少。\n"
-            "**不要把这条算进「全部通过」。**"
-        )
+    上一轮这条是 skip，理由是「上限从计划文件进来，那一层归 `impl-c`，它还停着」。
+    现在 `pre_validate` 自己有一个 `max_in_flight_activations` 参数，**这条路通了**——
+    计划文件那一层还没通，但判定不必等它：上限是个参数，裁判可以直接传。
+    """
+
+    def setUp(self):
+        if P.MISSING:
+            raise unittest.SkipTest(P.why_missing())
+        if not P.pass_accepts("pre_validate", "max_in_flight_activations"):
+            self.fail(
+                "`pre_validate` 没有 `max_in_flight_activations` 参数，这条判定没法喂上限。"
+                "12.4 说这条检查放 pass 1 还是 pass 4 由 `impl-a` 定、**只能一处**；"
+                "如果它搬去了别处，改这里指向新的那处，**不要退回 skip**。"
+            )
+
+    def _case(self, num_stages, delta):
+        num_microbatches = F.min_microbatches_for_delta(num_stages, delta) + 2
+        plan = F.canonical_delta_plan(num_stages, num_microbatches, delta)
+        peaks = F.oracle_inflight_peak(plan)
+        return plan, num_microbatches, max(peaks), peaks
+
+    def test_a_ceiling_below_the_real_peak_is_rejected(self):
+        """上限比真实峰值小一就必须报错，而且报错要说得出哪个 stage、峰值和上限各是多少。"""
+        for num_stages in (2, 4):
+            for delta in (1, 3, 8):
+                plan, num_microbatches, worst, peaks = self._case(num_stages, delta)
+                config = F.make_config(num_stages, num_microbatches)
+                with self.subTest(S=num_stages, delta=delta, peaks=peaks, limit=worst - 1):
+                    try:
+                        P.run_pass(
+                            "pre_validate",
+                            plan,
+                            config,
+                            max_in_flight_activations=worst - 1,
+                        )
+                    except Exception as exc:
+                        msg = "%s: %s" % (type(exc).__name__, exc)
+                        for number in (worst, worst - 1):
+                            self.assertTrue(
+                                A.has_number(msg, number),
+                                "报错里没说出 %d（峰值 %d / 上限 %d）。原文：%r"
+                                % (number, worst, worst - 1, msg),
+                            )
+                        continue
+                    self.fail(
+                        "上限 %d 小于真实峰值 %d（逐 stage 峰值 %s），但 pre_validate 放它过去了。"
+                        "12.4：声明了上限就强制。" % (worst - 1, worst, list(peaks))
+                    )
+
+    def test_a_ceiling_at_the_real_peak_is_accepted(self):
+        """反方向：上限正好等于峰值必须**放行**。
+
+        少了这一条，一个「见到上限就报错」的实现也能把上面那条骗过去。
+        """
+        for num_stages in (2, 4):
+            for delta in (1, 3, 8):
+                plan, num_microbatches, worst, peaks = self._case(num_stages, delta)
+                config = F.make_config(num_stages, num_microbatches)
+                with self.subTest(S=num_stages, delta=delta, peaks=peaks, limit=worst):
+                    P.run_pass(
+                        "pre_validate", plan, config, max_in_flight_activations=worst
+                    )
 
 
 if __name__ == "__main__":
