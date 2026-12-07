@@ -130,3 +130,68 @@ class TestAccumulationOrderIsIndependentOfDelta(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTheUpstreamCitationsStillPointAtTheRightLines(unittest.TestCase):
+    """把本文件引的两处**上游行号**钉住 —— 不然上游一动，论证就指错了地方。
+
+    为什么这条必须存在（决策表 3.17）：第 2、3 环的论证**全靠这两行**
+    （「累加顺序 = 该 stage 的 BW 次序」和「DP 规约按 `is_last_microbatch` 把闸」）。
+    而我们**会 rebase 到新的上游**，上游一改，行号就飘，而**飘掉的行号看起来和好的一模
+    一样**——读的人跟过去只会看到一行无关的代码，然后以为论证是编的。
+
+    这正是我在卡 008 上犯过的那个毛病的同一类：散文里的一个具体标识，世界会动而它不会。
+    那次是门槛，这次是行号；**区别只在于行号连「当时是对的」都留不下痕迹**。
+
+    读上游源码是允许的（4.14 只禁读**我们自己**的实现，上游是参照物），而且这里读的是
+    「那一行是不是还是那句话」，不是去看它怎么实现的。
+    """
+
+    #: 引的行 → 那一行必须包含的片段。片段取**语义承重**的那一小段，不取整行，
+    #: 这样上游改了缩进或格式不会假报。
+    CITATIONS = (
+        ("distributed/distributed_data_parallel.py", 652, "main_grad.add_"),
+        ("distributed/param_and_grad_buffer.py", 903, "is_last_microbatch"),
+    )
+
+    def _core_root(self):
+        import pathlib
+
+        # 本文件在 .../megatron/core/pipeline_parallel/flexsched/tests_oracle/
+        return pathlib.Path(__file__).resolve().parents[3]
+
+    def test_each_cited_line_still_contains_what_it_is_cited_for(self):
+        root = self._core_root()
+        for relative, lineno, fragment in self.CITATIONS:
+            path = root / relative
+            with self.subTest(file=relative, line=lineno, fragment=fragment):
+                self.assertTrue(path.is_file(), "引的上游文件不在了：%s" % path)
+                lines = path.read_text(encoding="utf-8").split("\n")
+                self.assertGreaterEqual(
+                    len(lines), lineno, "上游文件只有 %d 行，引的是第 %d 行" % (len(lines), lineno)
+                )
+                self.assertIn(
+                    fragment,
+                    lines[lineno - 1],
+                    "上游 %s 第 %d 行已经不含 %r 了（现在是 %r）。\n"
+                    "**这不是把行号改掉就完事**：先确认那段逻辑还在、语义没变，"
+                    "再更新行号和 `test_oracle_gradient_order_premise` 的论证；"
+                    "要是语义变了，12.7 第 3 条那条「逐位相同」的判据可能不再成立。"
+                    % (relative, lineno, fragment, lines[lineno - 1].strip()[:80]),
+                )
+
+    def test_the_cited_fragments_are_unique_enough_to_relocate(self):
+        """每个片段在它那个文件里出现的次数要少 —— 这样行号飘了也能找回去。
+
+        没有这一条，上面那条红了之后人只能手工翻文件；片段若唯一，`grep` 一下就定位到了。
+        """
+        root = self._core_root()
+        for relative, _lineno, fragment in self.CITATIONS:
+            text = (root / relative).read_text(encoding="utf-8")
+            with self.subTest(file=relative, fragment=fragment):
+                self.assertLessEqual(
+                    text.count(fragment),
+                    8,
+                    "%r 在 %s 里出现 %d 次，太多了，飘了之后不好定位——换一个更specific的片段"
+                    % (fragment, relative, text.count(fragment)),
+                )
