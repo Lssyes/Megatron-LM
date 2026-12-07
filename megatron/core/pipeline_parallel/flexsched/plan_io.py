@@ -54,7 +54,7 @@ import json
 import os
 from typing import Any
 
-from .graph import Node, OpType, Plan
+from .graph import Node, OpType, Plan, is_usable_int, is_usable_number
 
 #: header 里**一个都不许少**的字段，顺序固定。缺了就是文件坏了。
 HEADER_REQUIRED_FIELDS = ("num_stages", "num_microbatches", "num_layer_groups", "produced_by")
@@ -80,6 +80,26 @@ NODE_FIELDS = (
     "start_time",
     "end_time",
 )
+
+#: 每个节点字段收什么：``(要整数还是实数, 能不能是 null)``。``op`` 单独处理（它是枚举名）。
+#:
+#: **这里只管类型，不管取值范围。** 范围是按字段定的，而且已经各有归属：``stage`` 的上界在
+#: `plan_from_jsonl` 里按 header 的 ``num_stages`` 查，别的交给 pass 链
+#: （`passes/pre_validate.py` 等）。这一卡补的是"`true` 被当成整数"那个洞，所以不顺手往格式层
+#: 加新的范围约束——那会把 pass 链已经在管的事变成两处定义，而且可能把 pass 写的某个合法取值
+#: 挡在外面。
+_NODE_FIELD_RULES = {
+    "stage": (int, False),
+    "mb": (int, False),
+    "layer_group": (int, False),
+    "recv_peer_stage": (int, True),
+    "send_peer_stage": (int, True),
+    "comm_peer_stage": (int, True),
+    "comm_pair_id": (int, True),
+    # 时间是实数，但 JSON 里 ``1`` 读出来是 ``int``，那也该收。
+    "start_time": (float, True),
+    "end_time": (float, True),
+}
 
 
 def node_to_dict(node: Node) -> dict[str, Any]:
@@ -115,9 +135,13 @@ def plan_from_jsonl(text: str) -> Plan:
     header = _loads_object(header_line, header_lineno)
     _check_keys(header, HEADER_FIELDS, header_lineno, "header", required=HEADER_REQUIRED_FIELDS)
 
+    # 三个规模字段一起查。原来只查 `num_stages`，而且那一处**漏了 bool**
+    # （`isinstance(True, int)` 为真），于是 `"num_stages": true` 静悄悄当成 1 段通过；
+    # `num_microbatches` 和 `num_layer_groups` 则一点都没查过，什么值都能进 `Plan`。
+    # `num_layer_groups` 尤其不能是 0：`Node.get_prev_key` 要对它取模。
+    for name in ("num_stages", "num_microbatches", "num_layer_groups"):
+        _require_at_least_one(header[name], name, header_lineno)
     num_stages = header["num_stages"]
-    if not isinstance(num_stages, int) or num_stages < 1:
-        raise ValueError(f"第 {header_lineno} 行 num_stages 必须是 >= 1 的整数，拿到 {num_stages!r}")
 
     # 在读节点之前就把它校掉：header 坏了没必要再去解析几千行节点。
     max_in_flight = _read_max_in_flight_activations(header, header_lineno)
@@ -186,6 +210,38 @@ def _check_keys(
         raise ValueError(f"第 {lineno} 行 {what} 有不认识的字段：{unknown}")
 
 
+def _require_at_least_one(value: Any, name: str, lineno: int) -> None:
+    """header 里的规模字段：必须是 ``>= 1`` 的整数，``bool`` 不算。"""
+    if not is_usable_int(value) or value < 1:
+        raise ValueError(
+            f"第 {lineno} 行 {name} 必须是 >= 1 的整数，拿到 {value!r}"
+            f"（{type(value).__name__}）。注意 bool 不算整数：true 会被当成 1"
+        )
+
+
+def _require_node_value(value: Any, name: str, lineno: int) -> None:
+    """节点字段：按 `_NODE_FIELD_RULES` 查类型。``bool`` 一律不算数。"""
+    rule = _NODE_FIELD_RULES.get(name)
+    if rule is None:
+        raise ValueError(
+            f"节点字段 {name!r} 在 NODE_FIELDS 里，却没有取值规则。"
+            f"加字段的人要同时往 _NODE_FIELD_RULES 里加一条，否则那个字段就是**不校验的**"
+        )
+    kind, allow_none = rule
+    if value is None:
+        if allow_none:
+            return
+        raise ValueError(f"第 {lineno} 行 {name} 不能是 null")
+    ok = is_usable_int(value) if kind is int else is_usable_number(value)
+    if not ok:
+        want = "整数" if kind is int else "数"
+        raise ValueError(
+            f"第 {lineno} 行 {name} 必须是{want}"
+            f"{'，或者 null' if allow_none else ''}，拿到 {value!r}"
+            f"（{type(value).__name__}）。注意 bool 不算数：true 会被当成 1、false 当成 0"
+        )
+
+
 def _read_max_in_flight_activations(header: dict[str, Any], lineno: int) -> int | None:
     """读 header 里的在飞激活上限。**键不存在**和**键存在但值不合法**是两件相反的事。
 
@@ -203,7 +259,7 @@ def _read_max_in_flight_activations(header: dict[str, Any], lineno: int) -> int 
     value = header[name]
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    if not is_usable_int(value) or value < 1:
         raise ValueError(
             f"第 {lineno} 行 {name} 必须是 >= 1 的整数，或者 null / 整行不写"
             f"（那两种都表示这份计划不声明上限），拿到 {value!r}"
@@ -223,4 +279,6 @@ def _node_from_dict(raw: dict[str, Any], lineno: int) -> Node:
             f"第 {lineno} 行 op={op_name!r} 不是 OpType 的名字，应当是 {names} 之一"
         ) from None
     rest = {name: raw[name] for name in NODE_FIELDS if name != "op"}
+    for name, value in rest.items():
+        _require_node_value(value, name, lineno)
     return Node(op=op, **rest)

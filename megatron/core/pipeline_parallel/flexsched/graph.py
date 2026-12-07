@@ -28,6 +28,31 @@ from __future__ import annotations
 import enum
 import math
 from dataclasses import dataclass
+from typing import Any
+
+
+def is_usable_int(value: Any) -> bool:
+    """`value` 能不能当一个整数用。**`bool` 不能。**
+
+    `isinstance(True, int)` 在 Python 里为真，所以凡是"这个字段得是整数"的检查，只写
+    `isinstance(value, int)` 都会**放 `True` / `False` 过去**，而且错得无声：`True` 会变成 1、
+    `False` 会变成 0——**一个用户根本没写的数**。jsonl 里 `true` 正是这么静悄悄变成"1 段"的。
+
+    **这个判据本包只有这一份定义**（决策表 4.7）。它原来在三个地方各写了一遍、每次只管住写它
+    那个人眼前的那一个字段：`plan_io._read_max_in_flight_activations`、本模块的
+    `_check_costs_are_usable`、`passes/pre_validate.py`。三处都写对了，**而谁都没有回头扫一遍
+    同一个格式里其余的数字字段**，于是另外 15 个字段一直是敞着的。
+    """
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_usable_number(value: Any) -> bool:
+    """`value` 能不能当一个实数用（整数也算）。**`bool` 不能**，理由同 `is_usable_int`。
+
+    有限性和非负不在这里判：那两件是**按字段**定的（代价要非负有限，时间要非负，而 stage 号
+    的上界取决于 `num_stages`），而这个判据只管"类型对不对"。
+    """
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 #: `GraphConfig` 里哪几个字段是"代价"。调度器声明自己消费哪些代价字段时只能从这里挑
 #: （见 `registry.register` 和 `docs/接口.md` 第 17 节）。
@@ -243,11 +268,24 @@ class GraphConfig:
     num_layer_groups: int
 
     def __post_init__(self) -> None:
-        """校验规模、三个长度，以及每一项的取值。不对就抛 ``ValueError``，**不补默认值**。"""
-        if self.num_stages < 1:
-            raise ValueError(f"num_stages 至少是 1，拿到 {self.num_stages}")
-        if self.num_microbatches < 1:
-            raise ValueError(f"num_microbatches 至少是 1，拿到 {self.num_microbatches}")
+        """校验规模、三个长度，以及每一项的取值。不对就抛 ``ValueError``，**不补默认值**。
+
+        三个规模字段**先查类型再比大小**，顺序是有意的：`bool` 要挡掉（`True` 会当成 1 段
+        通过，见 `is_usable_int`），而非数字的值（比如 `"2"`）若直接去比 `< 1` 会抛
+        ``TypeError``，那和本类其余的 ``ValueError`` 不一致。
+
+        **这三个字段走不到 jsonl 那一层**（`GraphConfig` 是入口脚本和调度器现场构造的，不从
+        计划文件读），所以它们只能在这里拦——这也是为什么同一个洞要在两个地方各补一次。
+        """
+        for name in ("num_stages", "num_microbatches", "num_layer_groups"):
+            value = getattr(self, name)
+            if not is_usable_int(value):
+                raise ValueError(
+                    f"{name} 必须是整数，拿到 {type(value).__name__}（{value!r}）。"
+                    f"注意 bool 不算整数：True 会被当成 1"
+                )
+            if value < 1:
+                raise ValueError(f"{name} 至少是 1，拿到 {value}")
         wanted = (
             ("cost_f", self.cost_f, self.num_stages),
             ("cost_b", self.cost_b, self.num_stages),
@@ -282,7 +320,7 @@ def _check_costs_are_usable(name: str, values: tuple) -> None:
     `1f1b`。只有**分母** `f + b` 不能为 0，那是用到它的调度器自己的前提，由它自己查。
     """
     for index, value in enumerate(values):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if not is_usable_number(value):
             raise ValueError(
                 f"{name}[{index}] 必须是数，拿到 {value!r}（{type(value).__name__}）"
             )
