@@ -144,17 +144,41 @@ class P2PTransport:
         for to_next in (True, False):
             peer = self.next_rank if to_next else self.prev_rank
             if peer is None:
+                _log(f"{self._who()} to_next={to_next} 这一侧没有对端，跳过")
                 continue
             sent = torch.empty((1,), dtype=self.dtype, device=self.device)
+            _log(
+                f"{self._who()} 即将 isend to_next={to_next} dst={peer} "
+                f"group={_group_label(self.send_group)}"
+            )
             send_handle = torch.distributed.isend(
                 tensor=sent, dst=peer, group=self.send_group
             )
             received = torch.empty((1,), dtype=self.dtype, device=self.device)
+            _log(
+                f"{self._who()} 即将 irecv to_next={to_next} src={peer} "
+                f"group={_group_label(self.recv_group)}"
+            )
             recv_handle = torch.distributed.irecv(
                 tensor=received, src=peer, group=self.recv_group
             )
+            _log(f"{self._who()} 即将 wait(send) to_next={to_next}")
             send_handle.wait()
+            _log(f"{self._who()} 即将 wait(recv) to_next={to_next}")
             recv_handle.wait()
+            _log(f"{self._who()} to_next={to_next} 这一轮完成")
+        _log(f"{self._who()} 热身完成")
+
+    def _who(self) -> str:
+        """日志前缀：全局 rank 和组内 rank 都要有。
+
+        **两个都要**：`_pick_groups` 按**组内** rank 的奇偶分组，而 `isend` / `irecv` 的
+        `dst` / `src` 是**全局** rank。只打一个的话，对不上日志里的 `dst=` 和奇偶判断。
+        """
+        return (
+            f"global_rank={torch.distributed.get_rank()} "
+            f"pp_rank={self.pp_group.rank()}/{self.pp_group.size()}"
+        )
 
     def _require_bootstrapped(self) -> None:
         if not self._bootstrapped:
@@ -162,6 +186,32 @@ class P2PTransport:
                 "post 之前必须先 bootstrap()：不热身的话不同 rank 第一次建 communicator 的"
                 "顺序可能不同，会死锁（pytorch issue #129140，技术方案 12.5 第二笔账）"
             )
+
+
+def _log(message: str) -> None:
+    """热身的诊断日志，**无条件打，每个 rank 都打**。
+
+    **为什么不设开关**：热身一个进程只跑一次（`executor._build_transport` 缓存实例），所以
+    这里总共只有几行，刷不了屏。而它要照亮的那件事**没有别的照亮办法**：communicator 懒初始化
+    挂住的时候，进程既不报错也不退出，`py-spy` 之外唯一的线索就是"最后一行日志停在哪"。
+    2026-12-07 真机上那次 40 秒零进展，就是因为这里一行日志都没有，只能从代码推断。
+
+    **不用 `print_rank_0`**：这件事的全部内容就是**两个 rank 的顺序不一样**，只打 rank 0 的话
+    恰好把要看的东西丢掉。
+    """
+    print(f"[flexsched/bootstrap] {message}", flush=True)
+
+
+def _group_label(group: Any) -> str:
+    """日志里怎么称呼一个进程组。
+
+    **按身份判，不按名字**：`WORLD` 是不是同一个对象，是这里唯一要分清的事（12.5 第 1 笔账
+    的双组就是 `pp_group` 和 `WORLD`）。`ProcessGroup.name()` 之类在不同 torch 版本上形状不一，
+    而 `is` 不会。
+    """
+    if group is torch.distributed.group.WORLD:
+        return "WORLD"
+    return "pp_group"
 
 
 def _pick_groups(pp_group: Any) -> Tuple[Any, Any]:
