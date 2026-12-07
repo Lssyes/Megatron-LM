@@ -238,27 +238,87 @@ class BuildFromAPlanFileTest(EntryScriptCase):
         self.assertNotIsInstance(caught.exception, AssertionError)
 
 
-class TheOtherRoutesStillWorkTest(EntryScriptCase):
-    """放开代价那件事**只放开了 `manual_plan`**，别的调度器口径没动。"""
+class CostsAreAcceptedOnEveryRouteTest(EntryScriptCase):
+    """**代价一律可给；声明了 `cost_fields` 的调度器必须给。**
+
+    这一组钉的是**改了什么、没改什么**。原来的口径是"声明 `cost_fields = ()` 就不许给代价"，
+    于是五个调度器里那四个算出的时间**全是 0**——pass 4 在那些路上等于没跑。那条检查把
+    "调度器读哪些代价去**产出**计划"和"pass 4 要代价去**给计划算时间**"合成了一个问题。
+    """
 
     def setUp(self) -> None:
         self.entry = self.load_entry()
 
-    def test_1f1b_still_refuses_costs(self) -> None:
+    def test_1f1b_now_accepts_costs(self) -> None:
+        """⚠️ **这一条原来是反的**（`test_1f1b_still_refuses_costs`，断言它报错）。
+
+        现在它必须收下，而且代价要真的进 `GraphConfig`——否则就只是"不报错"而已。
+        """
+        config = self.entry.build_graph_config(Args(flexsched_costs="1.0,2.0,0.5"))
+        self.assertEqual(config.cost_f, (1.0, 1.0))
+        self.assertEqual(config.cost_b, (2.0, 2.0))
+        self.assertEqual(config.cost_comm, (0.5,))
+
+    def test_every_route_accepts_them(self) -> None:
+        for name in ("1f1b", "eager_1f1b", "manual_launch", "h1f1b"):
+            with self.subTest(scheduler=name):
+                args = Args(flexsched_scheduler=name, flexsched_costs="1.0,2.0,0.5")
+                config = self.entry.build_graph_config(args)
+                self.assertEqual(config.cost_f, (1.0, 1.0))
+
+    def test_giving_costs_makes_the_times_stop_being_zero(self) -> None:
+        """**这就是那条检查错在哪的证据**，端到端量的。
+
+        不给代价 → 每个 `end_time` 都是 0.0，于是"比较两种排法的 makespan"毫无意义。
+        给了代价 → 时间散开。
+        """
+
+        def end_times(costs):
+            args = Args(flexsched_costs=costs)
+            config = self.entry.build_graph_config(args)
+            plan = self.entry.build_schedule_plan(args, config)
+            return {node.end_time for nodes in plan.stages for node in nodes}
+
+        self.assertEqual(end_times(None), {0.0}, "不给代价时时间本来就该全是 0")
+        spread = end_times("1.0,2.0,0.5")
+        self.assertNotEqual(spread, {0.0})
+        self.assertGreater(len(spread), 1, f"时间没散开：{sorted(spread)}")
+        self.assertGreater(max(spread), 0.0)
+
+    def test_omitting_them_is_still_allowed(self) -> None:
+        """**这一条钉的是没改什么**：代价仍然可选，不给照样建得出计划。"""
+        args = Args()
+        config = self.entry.build_graph_config(args)
+        self.assertEqual(config.cost_f, (0.0, 0.0))
+        plan = self.entry.build_schedule_plan(args, config)
+        self.assertEqual(plan.num_stages, 2)
+
+    def test_h1f1b_still_requires_costs(self) -> None:
+        """**这一条一个字没动**：声明了 `cost_fields` 的仍然必须给。
+
+        `h1f1b` 拿代价算 δ（`δ_i = 1 + ⌈2·c_i/(f+b)⌉`），不给它就只能瞎猜。
+        """
         with self.assertRaises(ValueError) as caught:
-            self.entry.build_graph_config(Args(flexsched_costs="1.0,2.0,0.5"))
-        self.assertIn("不看任何代价", str(caught.exception))
+            self.entry.build_graph_config(Args(flexsched_scheduler="h1f1b"))
+        self.assertIn("--flexsched-costs", str(caught.exception))
+
+    def test_h1f1b_builds_when_they_are_given(self) -> None:
+        args = Args(flexsched_scheduler="h1f1b", flexsched_costs="1.0,2.0,0.5")
+        config = self.entry.build_graph_config(args)
+        plan = self.entry.build_schedule_plan(args, config)
+        self.assertEqual(plan.num_stages, 2)
+
+    def test_the_wrong_number_of_costs_is_still_refused(self) -> None:
+        """代价个数要 2 + (S-1)。放开"能不能给"不等于放开"给几个"。"""
+        with self.assertRaises(ValueError) as caught:
+            self.entry.build_graph_config(Args(flexsched_costs="1.0,2.0"))
+        self.assertIn("--flexsched-costs", str(caught.exception))
 
     def test_1f1b_still_builds(self) -> None:
         args = Args()
         config = self.entry.build_graph_config(args)
         plan = self.entry.build_schedule_plan(args, config)
         self.assertEqual(plan.num_stages, 2)
-
-    def test_h1f1b_still_requires_costs(self) -> None:
-        with self.assertRaises(ValueError) as caught:
-            self.entry.build_graph_config(Args(flexsched_scheduler="h1f1b"))
-        self.assertIn("--flexsched-costs", str(caught.exception))
 
 
 if __name__ == "__main__":

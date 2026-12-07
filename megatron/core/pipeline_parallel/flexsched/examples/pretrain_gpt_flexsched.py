@@ -67,8 +67,11 @@ def add_entry_args(parser):
         '--flexsched-costs',
         type=str,
         default=None,
-        help='Costs in milliseconds for the schedulers that read them, written as '
-        'forward_ms,backward_ms,link_ms[,link_ms...]. Only h1f1b needs it.',
+        help='Costs in milliseconds, written as forward_ms,backward_ms,link_ms'
+        '[,link_ms...]. Optional on every route: they feed the timing model that '
+        'fills in each node start and end time, so without them those times are '
+        'all zero and comparing two orderings by makespan says nothing. Required '
+        'by h1f1b, which reads them to derive its launch counts.',
     )
     return parser
 
@@ -99,18 +102,24 @@ def build_graph_config(args):
             f"调度器 {name!r} 要代价字段 {list(needed)}，"
             f"请给 --flexsched-costs forward_ms,backward_ms,link_ms[,...]"
         )
-    # `manual_plan` 的 `cost_fields` 是空的——它不看代价来**产出**计划（计划是人写的）。
-    # 但 **pass 4 要代价来算时间**，而一份手写计划的时间正是写它的人想看的东西
-    # （比较两种排法的 makespan）。所以这条路上 `--flexsched-costs` 是**可给可不给**：
-    # 给了就进 `GraphConfig`、pass 4 算出真时间；不给就全是 0，计划照样能跑，只是时间无意义。
+    # ⚠️ **这里原来还有一条检查：声明 `cost_fields = ()` 的调度器不许给 `--flexsched-costs`。
+    # 那条检查是错的，已删。**
     #
-    # ⚠️ 别的调度器这里**没有放开**：它们仍然是"声明不看代价就不许给"。
-    # 那条口径有一个我查出来的问题（五个调度器里四个声明 `cost_fields = ()`，于是那四条路
-    # 的时间全是 0），但那是另一件事，已经报给监工，不在这一卡里改。
-    if args.flexsched_costs and not needed and name != "manual_plan":
-        raise ValueError(
-            f"调度器 {name!r} 不看任何代价，却给了 --flexsched-costs"
-        )
+    # 它把两个问题合成了一个：
+    #
+    # * `cost_fields` 说的是"**这个调度器读哪些代价去产出计划**"——`h1f1b` 读（它拿代价算 δ），
+    #   另外四个不读（1F1B 那类排法和代价无关）；
+    # * 而 **pass 4 要代价是为了给这个计划算时间**，这件事**和哪个调度器无关**，每条路都要。
+    #
+    # 后果是实测过的：五个调度器里四个声明 `cost_fields = ()`，于是**除 `h1f1b` 外每条路算出
+    # 的 `end_time` 集合都是 `{0.0}`** ——pass 4 在那些路上等于没跑。而"比较两种排法的
+    # makespan"正是手写计划这条路最有用的那件事，全零时间把它静默关掉了。
+    #
+    # 那条检查原来的理由是"给了不该给的要报错，不然用户以为自己设的参数生效了"
+    # （卡 004 补充裁决）。**在改正后的模型里那个参数确实生效**（它进 `GraphConfig`、pass 4
+    # 用它算时间），所以那个理由自己消解了——和 12.5 第 1 笔账同一个形状。
+    #
+    # 现在的口径一句话：**代价一律可给；声明了 `cost_fields` 的调度器必须给**（上面那条）。
 
     if args.flexsched_costs:
         numbers = [float(piece) for piece in args.flexsched_costs.split(',')]
