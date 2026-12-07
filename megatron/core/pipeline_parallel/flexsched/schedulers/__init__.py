@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from . import eager_one_f_one_b  # noqa: F401  # import 即注册
 from . import one_f_one_b  # noqa: F401  # import 即注册
 
-__all__ = ["one_f_one_b"]
+__all__ = ["eager_one_f_one_b", "one_f_one_b"]
