@@ -540,9 +540,51 @@ class TheExpectedMagnitudesCarryProvenanceTest(unittest.TestCase):
         table = self.source.split("## 二、")[0]
         # 原来那一行以 "``SEND_ACT``          ≈0" 结尾；只查那个尾巴，不抄整行。
         self.assertNotIn("``SEND_ACT``          ≈0", table)
-        for claim in ("~116 µs", "~8.3 µs"):
+        for claim in ("115.98 µs", "~8.3 µs"):
             with self.subTest(claim=claim):
                 self.assertIn(claim, table)
+
+    def test_the_merged_median_carries_its_scale(self) -> None:
+        """⚠️ **出处光有提交号不够，必须含规模。**
+
+        这条口径是实测逼出来的：同一个提交、同一个 op（`RECV_GRAD`），S=2/m=4/δ=3 是
+        121.6 µs，S=3/m=6 是 85.1 µs，**差 43%**。只写提交号的出处**看起来**完整，
+        而它答不了"这个数是在什么形状上量的"。
+        """
+        table = self.source.split("## 二、")[0]
+        for mark in ("S=2 / m=4 / δ=3", "规模"):
+            with self.subTest(mark=mark):
+                self.assertIn(mark, table)
+
+    def test_the_per_op_spread_is_stated(self) -> None:
+        """**这一行是那次细化真正的产出**：不是更准的数，是"给一个数"本身能错多少。"""
+        table = self.source.split("## 二、")[0]
+        self.assertIn("1.30–1.48×", table)
+        self.assertIn("~25%", table)
+
+    def test_no_single_per_op_number_is_handed_out_as_the_answer(self) -> None:
+        """四跑的逐 op 表要在（它是证据），而"不写四个逐 op 数"的理由也要在。
+
+        理由必须是**那个观察**（`RECV_GRAD` 换规模差 43%），不是一句"谨慎起见"。
+        """
+        table = self.source.split("## 二、")[0]
+        self.assertIn("43%", table)
+        self.assertIn("不写四个逐 op 数", table)
+        for value in ("116.3", "137.1", "102.9", "82.8"):
+            with self.subTest(value=value):
+                self.assertIn(value, table)
+
+    def test_the_four_run_subfact_is_not_overstated(self) -> None:
+        """唯一经得起四跑的子事实要在，**而且那句更强的说法要被明确否掉**。
+
+        "`RECV_ACT` 始终低于合并中位 15.7–24.7%"四跑成立；
+        "`RECV_ACT` 是最便宜的那个 op"**四跑不成立**（δ=1 那跑 `RECV_GRAD` 102.9 更低）。
+        两句话很像，所以文档里必须把后者写明是错的——否则下一个人会用那句强的。
+        """
+        table = self.source.split("## 二、")[0]
+        self.assertIn("15.7–24.7%", table)
+        self.assertIn("四跑不成立", table)
+        self.assertIn("机制未量", table)
 
     def test_the_measurements_name_their_source(self) -> None:
         for mark in ("卡 019", "2f3986d16", "只跟踪 nvtx"):
