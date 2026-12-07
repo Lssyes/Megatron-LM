@@ -30,16 +30,34 @@ import oracle_fixtures as F
 import oracle_passes as P
 from flexsched.graph import GraphConfig
 
-#: `gpu` 实测的墙钟噪声底是 3.5–5%（量法：拿两次计算完全相同、loss 逐位一致的跑比中位数，
-#: 54.7 对 56.6 ms）。这里取**保守端 5%**。
-NOISE_FLOOR = 0.05
-
 #: 「清楚可分辨」要几倍噪声底。**事先写定，不许事后挑**——这道闸存在的全部意义就是不让
-#: 阈值跟着测出来的数走。
+#: 阈值跟着测出来的数走。噪声底可以换（它是测量值），这个倍数不可以（它是判据）。
 K_SIGMA = 3
 
-#: 过闸门槛。
-GATE_THRESHOLD = K_SIGMA * NOISE_FLOOR
+#: 噪声底的几个具名估计。**门槛是算出来的，不是写死的**（`gate_threshold`）——
+#: `oracle` 自己在卡 006 回执里说过「噪声底收紧时要重跑窗口函数，而不是改个常数」。
+#:
+#: | 估计 | 来历 | 门槛 `3×` |
+#: |---|---|---|
+#: | `NOISE_FLOOR_RANGE` | `gpu` 5 个样本的**极差**，保守端 | 12.6% |
+#: | `NOISE_FLOOR_SIGMA` | 同 5 个样本的 **1σ**，乐观端 | 4.8% |
+#: | `NOISE_FLOOR_LEGACY_2_SAMPLE` | 最早 2 个样本推的 5%，**已被取代** | 15% |
+#:
+#: 那 5 个中位数是 54.7 / 56.6 / 54.7 / 54.3 / 54.9 ms —— **56.6 那次是离群值**，所以早先
+#: 的 3.5–5% 不算错，只是代表性不足（2 个样本里有 1 个是离群值）。
+NOISE_FLOOR_RANGE = 0.042
+NOISE_FLOOR_SIGMA = 0.016
+NOISE_FLOOR_LEGACY_2_SAMPLE = 0.05
+
+#: 默认取**保守端**（极差）。规划时低估门槛是危险的那一侧：会让人以为测得出而其实测不出。
+NOISE_FLOOR = NOISE_FLOOR_RANGE
+
+
+def gate_threshold(noise_floor: float = None) -> float:
+    """过闸门槛 = `K_SIGMA × 噪声底`。**算出来的，不是常数。**"""
+    if noise_floor is None:
+        noise_floor = NOISE_FLOOR
+    return K_SIGMA * noise_floor
 
 #: 论文 §2.3.1 的那条边界：Eager-1F1B 能完全覆盖到 `c <= (f+b)/2`，也就是 `c/(f+b) <= 0.5`
 #: （决策表 4.16 把它和 δ<=2 的等价关系记在一起）。**在这条边界之内，H-1F1B 没有增量可赢**，
@@ -102,8 +120,12 @@ def gate(
     cost_comm,
     delta_slow: int = 2,
     delta_fast: int = 3,
+    noise_floor: float = None,
 ):
-    """返回 `(预测增益, 过不过闸)`。这是卡要的那个「可调用的东西」。"""
+    """返回 `(预测增益, 过不过闸)`。这是卡要的那个「可调用的东西」。
+
+    `noise_floor` 不给就用默认的保守端；门槛由它算出来（`gate_threshold`）。
+    """
     gain = predicted_gain(
         num_stages,
         num_microbatches,
@@ -113,13 +135,17 @@ def gate(
         delta_slow=delta_slow,
         delta_fast=delta_fast,
     )
-    return gain, gain >= GATE_THRESHOLD
+    return gain, gain >= gate_threshold(noise_floor)
 
 
-def gate_from_ratio(num_stages, num_microbatches, ratio, b_over_f: float = 2.0):
+def gate_from_ratio(
+    num_stages, num_microbatches, ratio, b_over_f: float = 2.0, noise_floor: float = None
+):
     """按比值调闸，`gpu` 把 `cost_comm` 量回来之后直接用这个。"""
     cost_f, cost_b, cost_comm = costs_from_ratio(ratio, b_over_f=b_over_f)
-    return gate(num_stages, num_microbatches, cost_f, cost_b, cost_comm)
+    return gate(
+        num_stages, num_microbatches, cost_f, cost_b, cost_comm, noise_floor=noise_floor
+    )
 
 
 #: 扫比值用的步长和上界。带比这个步长还窄的话会被漏掉——这是已知的分辨率限制，
@@ -129,7 +155,11 @@ SCAN_HI = 24.0
 
 
 def measurable_ratio_window(
-    num_stages, num_microbatches, b_over_f: float = 2.0, hi: float = SCAN_HI
+    num_stages,
+    num_microbatches,
+    b_over_f: float = 2.0,
+    hi: float = SCAN_HI,
+    noise_floor: float = None,
 ):
     """过闸的比值区间 `(下沿, 上沿, 是否连续)`；整个范围都过不了返回 `None`。
 
@@ -152,7 +182,9 @@ def measurable_ratio_window(
     steps = int(round((hi - EAGER_COVERAGE_RATIO) / SCAN_STEP)) + 1
     for i in range(steps):
         ratio = EAGER_COVERAGE_RATIO + i * SCAN_STEP
-        if gate_from_ratio(num_stages, num_microbatches, ratio, b_over_f)[1]:
+        if gate_from_ratio(
+            num_stages, num_microbatches, ratio, b_over_f, noise_floor=noise_floor
+        )[1]:
             passing.append(ratio)
     if not passing:
         return None
@@ -165,7 +197,9 @@ def measurable_ratio_window(
     def _refine(low, high):
         for _ in range(20):
             mid = (low + high) / 2.0
-            if gate_from_ratio(num_stages, num_microbatches, mid, b_over_f)[1]:
+            if gate_from_ratio(
+                num_stages, num_microbatches, mid, b_over_f, noise_floor=noise_floor
+            )[1]:
                 high = mid
             else:
                 low = mid
@@ -177,14 +211,20 @@ def measurable_ratio_window(
 
 
 def ratio_where_gate_opens(
-    num_stages, num_microbatches, b_over_f: float = 2.0, hi: float = SCAN_HI
+    num_stages,
+    num_microbatches,
+    b_over_f: float = 2.0,
+    hi: float = SCAN_HI,
+    noise_floor: float = None,
 ):
     """过闸区间的**下沿**；完全过不了返回 `None`。
 
     **单给这一个数是不够的**：`m` 小的时候闸开在一个带里，光有下沿会让人以为「比它大就行」。
     要给 `gpu` 的时候用 `measurable_ratio_window`，把上沿和连续性一起给。
     """
-    window = measurable_ratio_window(num_stages, num_microbatches, b_over_f, hi)
+    window = measurable_ratio_window(
+        num_stages, num_microbatches, b_over_f, hi, noise_floor=noise_floor
+    )
     return None if window is None else window[0]
 
 
@@ -202,3 +242,49 @@ MINIMAL_GPT_RATIO_ESTIMATE = 0.004
 #: 那条真慢链路：mail-22 ↔ b300/mail-26 约 0.7 Gb/s，64 MB 激活约 730 ms；
 #: overlap-exp 实测 `f+b ≈ 159.5 ms`。于是 `c/(f+b) ≈ 730/159.5 ≈ 4.6`（共用事实）。
 SLOW_LINK_RATIO = 4.6
+
+
+#: 一个格的三种形态（卡 006 查出来的那个三分法）。
+HALF_LINE = "半条线"
+BAND = "带"
+NO_WINDOW = "没有窗口"
+
+
+def classify(num_stages, num_microbatches, b_over_f: float = 2.0, noise_floor: float = None):
+    """这个 `(S, m)` 在给定噪声底下属于哪一种形态，连窗口一起返回。
+
+    返回 `(形态, 窗口)`：`形态` 是上面三个常量之一；`窗口` 是 `(下沿, 上沿, 是否连续)`
+    或 `None`。
+
+    **形态取决于噪声底**，所以它是参数而不是常数——门槛一降，窗口变宽，`带` 可能变成
+    `半条线`、`没有窗口` 可能长出窗口来。这正是卡 007 要量的那件事。
+    """
+    window = measurable_ratio_window(
+        num_stages, num_microbatches, b_over_f=b_over_f, noise_floor=noise_floor
+    )
+    if window is None:
+        return NO_WINDOW, None
+    # 上沿顶到扫描上界 = 在我们扫得到的范围内没再关回去。
+    if window[1] >= SCAN_HI - SCAN_STEP / 2.0:
+        return HALF_LINE, window
+    return BAND, window
+
+
+# ---------------------------------------------------------------------------
+# `gpu` 2026-12-07 实测的两条链路和两个 `f+b`
+# ---------------------------------------------------------------------------
+
+#: 慢链路 `b300-mail-2 ↔ mail-22` 的实测 `c/(f+b)`（最小 GPT 负载）。
+#: 我早先从带宽推算的是 `SLOW_LINK_RATIO ≈ 4.6`——**同量级同结论**，两条独立推导对上。
+MEASURED_SLOW_LINK_RATIO = 4.20
+
+#: H20 那条链路的实测 `c/(f+b)`。它在 `EAGER_COVERAGE_RATIO` 之内，所以预测增益**恰好是
+#: 0**——δ=3 在那条链路上买不到任何东西。**这是物理上的不可能，不是门槛没调好**，因此
+#: 任何噪声底估计都救不了它（有测试把守）。
+MEASURED_H20_LINK_RATIO = 0.011
+
+#: ⚠️ **两个 `f+b` 不许混。** 两者差一个数量级，混用会得出不存在配置的结论：
+#: 拿 159.5 去配 64 KiB 的激活会算出 `c/(f+b) ≈ 0.35`（不过闸），而那个配置并不存在。
+#: 本模块的输入是**比值**，所以计算不受影响；但**报数时必须说清是哪个负载**。
+F_PLUS_B_MINIMAL_GPT_MS = 13.68   # `gpu` 实测，最小 GPT
+F_PLUS_B_OVERLAP_EXP_MS = 159.5   # overlap-exp，64 MB 负载

@@ -34,14 +34,35 @@ def _sizes():
 class TestGateConstantsArePinned(unittest.TestCase):
     """常数写死在测试里 —— 这道闸的全部意义是不让阈值跟着测出来的数走。"""
 
-    def test_k_sigma_and_noise_floor(self):
-        self.assertEqual(3, G.K_SIGMA)
-        self.assertAlmostEqual(0.05, G.NOISE_FLOOR)
-        self.assertAlmostEqual(0.15, G.GATE_THRESHOLD)
+    def test_k_sigma_is_pinned_but_the_noise_floor_is_an_input(self):
+        """倍数钉死，噪声底是输入 —— 这两件事的性质不同。
 
-    def test_noise_floor_is_the_conservative_end_of_the_measurement(self):
-        """`gpu` 实测 3.5–5%，这里取 5%。取保守端是故意的：取 3.5% 会让门槛松一截。"""
-        self.assertGreaterEqual(G.NOISE_FLOOR, 0.05)
+        `K_SIGMA` 是**判据**（要几倍才算清楚可分辨），不许跟着数走。
+        噪声底是**测量值**，它会变，所以它是参数；**门槛由它算出来，不是写死的常数**。
+        这正是我在卡 006 回执里说的「噪声底收紧时要重跑窗口函数，而不是改个常数」。
+        """
+        self.assertEqual(3, G.K_SIGMA)
+        self.assertAlmostEqual(3 * G.NOISE_FLOOR, G.gate_threshold())
+        self.assertAlmostEqual(0.30, G.gate_threshold(0.10))
+        self.assertFalse(
+            hasattr(G, "GATE_THRESHOLD"), "门槛不许再是模块级常数，它必须是算出来的"
+        )
+
+    def test_the_three_named_noise_floors(self):
+        """三个具名估计都钉住，连来历一起。"""
+        self.assertAlmostEqual(0.042, G.NOISE_FLOOR_RANGE)  # 5 样本极差，保守端
+        self.assertAlmostEqual(0.016, G.NOISE_FLOOR_SIGMA)  # 同 5 样本 1σ，乐观端
+        self.assertAlmostEqual(0.05, G.NOISE_FLOOR_LEGACY_2_SAMPLE)  # 最早 2 样本，已取代
+        self.assertAlmostEqual(0.126, G.gate_threshold(G.NOISE_FLOOR_RANGE), places=6)
+        self.assertAlmostEqual(0.048, G.gate_threshold(G.NOISE_FLOOR_SIGMA), places=6)
+
+    def test_the_default_is_the_conservative_end(self):
+        """默认取保守端（极差），不取 1σ。
+
+        规划时**低估门槛是危险的那一侧**：会让人以为测得出而其实测不出。所以默认偏严。
+        """
+        self.assertAlmostEqual(G.NOISE_FLOOR_RANGE, G.NOISE_FLOOR)
+        self.assertGreater(G.NOISE_FLOOR, G.NOISE_FLOOR_SIGMA)
 
 
 class TestGainOnlyDependsOnTheRatio(unittest.TestCase):
@@ -84,7 +105,7 @@ class TestMinimalGptCannotBeMeasured(unittest.TestCase):
         实测通信占 iteration 的 0.78%，而门槛 15%。**0.78% < 15%，闸直接关。**
         这一条不依赖任何模型，所以它是最硬的那条。
         """
-        self.assertLess(G.MINIMAL_GPT_COMM_SHARE, G.GATE_THRESHOLD)
+        self.assertLess(G.MINIMAL_GPT_COMM_SHARE, G.gate_threshold())
 
     def test_the_model_also_says_the_gain_is_exactly_zero(self):
         """用时间模型：那个配置的 `c/(f+b) ≈ 0.004`，远在 Eager 覆盖区内，增益恰好 0。"""
@@ -121,7 +142,7 @@ class TestSlowLinkCanBeMeasured(unittest.TestCase):
             )
             with self.subTest(S=num_stages, M=num_microbatches, gain=round(gain, 4)):
                 self.assertTrue(passes)
-                self.assertGreater(gain, G.GATE_THRESHOLD)
+                self.assertGreater(gain, G.gate_threshold())
 
 
 class TestWhereTheGateOpens(unittest.TestCase):
@@ -207,15 +228,38 @@ class TestWhereTheGateOpens(unittest.TestCase):
         再二分」那种预设单调的实现，而那种实现对这种格会报**假的「测不出」**——那比报错的
         数更坏，它会让 `gpu` 放弃一个其实可测的配置。
         """
-        window = G.measurable_ratio_window(4, 11)
-        self.assertIsNotNone(window, "S=4 m=11 应当在一个带里过闸，不该报『测不出』")
+        window = G.measurable_ratio_window(2, 9)
+        self.assertIsNotNone(window, "S=2 m=9 应当在一个带里过闸，不该报『测不出』")
         lo, top, contiguous = window
         self.assertGreater(lo, G.EAGER_COVERAGE_RATIO)
         self.assertLess(top, G.SCAN_HI, "上沿应当在扫描上界之内——说明它真的关回去了")
         self.assertTrue(contiguous, "这一格的过闸区间应当是连着的一段")
         # 带内过、带外不过
-        self.assertTrue(G.gate_from_ratio(4, 11, (lo + top) / 2.0)[1])
-        self.assertFalse(G.gate_from_ratio(4, 11, top + 2.0)[1])
+        self.assertTrue(G.gate_from_ratio(2, 9, (lo + top) / 2.0)[1])
+        self.assertFalse(G.gate_from_ratio(2, 9, top + 2.0)[1])
+
+    def test_which_cell_is_a_band_depends_on_the_noise_floor(self):
+        """「带」这个形态**不会消失，它会搬家** —— 哪一格是带取决于门槛。
+
+        卡 006 那时门槛 15%，带在 `S=4, m=11`；门槛降到 12.6% 之后那一格变成了半条线，
+        带搬到了 `S=2, m=9`。所以
+
+        * 「带」是这套判据的**结构性**形态，不是某一格的偶然属性；
+        * 任何「某格是带」的断言都必须连着**噪声底**一起说。
+
+        ⚠️ 我找这一格时又踩了一次 3.10：先只扫了 `m = need … need+3`，没扫到带（S=2 的
+        带在 `m=9`，而 `need=4`），于是差点得出「12.6% 下没有带」的结论。**夹具又一次正好
+        停在缺陷看不见的取值上**——这是同一族函数上的第三次。
+        """
+        # 15% 门槛下 S=4/m=11 是带（卡 006 的那一格）
+        kind_old, window_old = G.classify(
+            4, 11, noise_floor=G.NOISE_FLOOR_LEGACY_2_SAMPLE
+        )
+        self.assertEqual(G.BAND, kind_old)
+        self.assertLess(window_old[1], G.SCAN_HI)
+        # 12.6% 门槛下同一格变成半条线
+        kind_new, _ = G.classify(4, 11)
+        self.assertEqual(G.HALF_LINE, kind_new)
 
     def test_some_configurations_are_unmeasurable_at_any_ratio(self):
         """还有第三种格：**任何链路速度下都测不出**。
@@ -324,9 +368,135 @@ class TestTheGateActuallyDiscriminates(unittest.TestCase):
         """
         gain, _ = G.gate_from_ratio(2, 16, G.MINIMAL_GPT_RATIO_ESTIMATE)
         self.assertGreaterEqual(gain, 0.0)
-        self.assertFalse(gain >= G.GATE_THRESHOLD)
+        self.assertFalse(gain >= G.gate_threshold())
         self.assertTrue(gain >= 0.0)  # 门槛取 0 时的判法
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSensitivityToTheNoiseFloorItself(unittest.TestCase):
+    """卡 007 第 3 件：用保守端和乐观端各跑一遍，看结论对**噪声底本身**有多敏感。
+
+    这不是走形式。`gpu` 的 5 个中位数是 54.7 / 56.6 / 54.7 / 54.3 / 54.9 ms，
+    **56.6 那次是离群值**。于是「噪声底」取极差（4.2%）还是取 1σ（1.6%）是一个判断，
+    而下面第二条测试说明**那个判断会改变某些配置「能不能测」的答案**——那是一个该被说出来
+    的脆弱点，不是一个实现细节。
+    """
+
+    def setUp(self):
+        if P.MISSING:
+            raise unittest.SkipTest(P.why_missing())
+
+    def test_a_lower_floor_never_narrows_a_window(self):
+        """噪声底越低（门槛越松），窗口只会变宽，不会变窄。
+
+        这是这套东西该有的单调性，而且它是**从定义推出来的**而不是我的假设：门槛降低
+        只会让更多的 ratio 满足 `增益 >= 门槛`，所以过闸的集合只增不减。
+        """
+        for num_stages, num_microbatches in ((2, 16), (4, 18), (3, 9)):
+            strict = G.measurable_ratio_window(
+                num_stages, num_microbatches, noise_floor=G.NOISE_FLOOR_RANGE
+            )
+            loose = G.measurable_ratio_window(
+                num_stages, num_microbatches, noise_floor=G.NOISE_FLOOR_SIGMA
+            )
+            with self.subTest(S=num_stages, M=num_microbatches):
+                self.assertIsNotNone(loose, "松门槛下反而没窗口，说明单调性破了")
+                if strict is not None:
+                    self.assertLessEqual(loose[0], strict[0])
+                    self.assertGreaterEqual(loose[1], strict[1])
+
+    def test_some_cells_change_classification_between_the_two_estimates(self):
+        """**这一条就是要报的那个脆弱点。**
+
+        `S=2, m=5` 和 `S=3, m=8` 在保守端（极差 4.2%，门槛 12.6%）是**没有窗口**，
+        在乐观端（1σ 1.6%，门槛 4.8%）变成**带**：
+
+            S=2, m=5   没有窗口  →  带 [0.686, 3.95]
+            S=3, m=8   没有窗口  →  带 [0.659, 4.20]
+
+        也就是说：**这些配置「能不能测」取决于我们怎么估噪声底，而不只取决于物理。**
+        报数时必须连噪声底一起报，而且**规划用保守端**（低估门槛是危险的那一侧）。
+        """
+        flipped = []
+        for num_stages, num_microbatches in ((2, 5), (3, 8)):
+            strict, _ = G.classify(
+                num_stages, num_microbatches, noise_floor=G.NOISE_FLOOR_RANGE
+            )
+            loose, _ = G.classify(
+                num_stages, num_microbatches, noise_floor=G.NOISE_FLOOR_SIGMA
+            )
+            if strict != loose:
+                flipped.append((num_stages, num_microbatches, strict, loose))
+            with self.subTest(S=num_stages, M=num_microbatches):
+                self.assertEqual(G.NO_WINDOW, strict)
+                self.assertEqual(G.BAND, loose)
+        self.assertEqual(2, len(flipped), "这两格的分类应当随噪声底翻转")
+
+    def test_the_robust_conclusions_hold_at_both_ends(self):
+        """哪些结论**不**随噪声底变 —— 这些才是可以放心告诉 `gpu` 的。"""
+        for noise_floor in (G.NOISE_FLOOR_RANGE, G.NOISE_FLOOR_SIGMA, G.NOISE_FLOOR_LEGACY_2_SAMPLE):
+            with self.subTest(noise_floor=noise_floor):
+                # 慢链路过得去
+                self.assertTrue(
+                    G.gate_from_ratio(4, 18, G.MEASURED_SLOW_LINK_RATIO, noise_floor=noise_floor)[1]
+                )
+                # H20 那条过不去
+                self.assertFalse(
+                    G.gate_from_ratio(4, 18, G.MEASURED_H20_LINK_RATIO, noise_floor=noise_floor)[1]
+                )
+                # 覆盖区内增益恒为 0
+                self.assertAlmostEqual(
+                    0.0, G.gate_from_ratio(4, 18, 0.4, noise_floor=noise_floor)[0], places=12
+                )
+
+
+class TestTheTwoMeasuredLinks(unittest.TestCase):
+    """`gpu` 实测的两条链路，直接喂这道闸。"""
+
+    def setUp(self):
+        if P.MISSING:
+            raise unittest.SkipTest(P.why_missing())
+
+    def test_the_slow_link_clears_the_gate_and_matches_my_earlier_estimate(self):
+        """慢链路 `b300-mail-2 ↔ mail-22` 实测 `c/(f+b) = 4.20`，过闸。
+
+        顺带：我从带宽推算的是 ≈4.6，实测 4.20 —— **同量级、同结论**，两条独立推导又对上
+        一次（一条从 0.7 Gb/s 和 64 MB 推，一条是直接量的）。
+        """
+        gain, passes = G.gate_from_ratio(4, 18, G.MEASURED_SLOW_LINK_RATIO)
+        self.assertTrue(passes)
+        self.assertGreater(gain, G.gate_threshold())
+        # 两个数落在同一侧，而且预测增益差不到一个百分点
+        estimated = G.gate_from_ratio(4, 18, G.SLOW_LINK_RATIO)[0]
+        self.assertLess(abs(gain - estimated), 0.01)
+
+    def test_the_h20_link_has_exactly_zero_gain_not_merely_a_small_one(self):
+        """H20 那条链路是**物理上的不可能**，不是门槛没调好。
+
+        `c/(f+b) = 0.011`，远在 `EAGER_COVERAGE_RATIO = 0.5` 之内，所以预测增益
+        **恰好是 0**，不是「太小」。
+
+        这个区别要紧：**「太小」可以靠降噪声底或者加大 k 去救，「恰好是 0」救不了**——
+        δ=3 在那条链路上买不到任何东西，因为它落在 Eager-1F1B 已经完全覆盖的区里。
+        所以这条结论对噪声底的任何估计都成立（上一个类里有测试把守）。
+        """
+        self.assertLess(G.MEASURED_H20_LINK_RATIO, G.EAGER_COVERAGE_RATIO)
+        gain, passes = G.gate_from_ratio(4, 18, G.MEASURED_H20_LINK_RATIO)
+        self.assertFalse(passes)
+        self.assertAlmostEqual(0.0, gain, places=12)
+
+    def test_the_two_f_plus_b_values_are_kept_apart(self):
+        """两个 `f+b` 不许混：13.68 ms 是最小 GPT 实测，159.5 ms 是 overlap-exp 的 64 MB 负载。
+
+        拿 159.5 去配 64 KiB 的激活会算出 0.35（不过闸），**但那是不存在的配置**。
+        本模块的输入是**比值**，所以不受影响——这条测试把两个数分开记住，并钉住
+        「报数时要说清是哪个负载」。
+        """
+        self.assertAlmostEqual(13.68, G.F_PLUS_B_MINIMAL_GPT_MS)
+        self.assertAlmostEqual(159.5, G.F_PLUS_B_OVERLAP_EXP_MS)
+        self.assertNotAlmostEqual(
+            G.F_PLUS_B_MINIMAL_GPT_MS, G.F_PLUS_B_OVERLAP_EXP_MS, places=1
+        )
