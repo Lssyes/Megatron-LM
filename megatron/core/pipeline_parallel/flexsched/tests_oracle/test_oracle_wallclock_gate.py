@@ -102,13 +102,23 @@ class TestMinimalGptCannotBeMeasured(unittest.TestCase):
     def test_model_free_upper_bound_is_already_below_the_threshold(self):
         """不用时间模型：调度最多只能把通信全藏起来，所以**增益的上界就是通信占比**。
 
-        实测通信占 iteration 的 0.78%，而门槛 15%。**0.78% < 15%，闸直接关。**
-        这一条不依赖任何模型，所以它是最硬的那条。
+        实测通信占 iteration 的 **2.0%**（`MINIMAL_GPT_COMM_SHARE`），而门槛是**算出来
+        的 12.6%**（`gate_threshold()` = 3σ × 噪声底 4.2%，不是常数）。**2.0% < 12.6%，闸
+        直接关。** 这一条不依赖任何模型，所以它是最硬的那条。
+        ⚠️ **这段原来写的是「0.78%，而门槛 15%」，两个数都作废了**：份额的新值和作废理由
+        见 `oracle_wallclock_gate.py` 第 339、345 行；15% 是**旧噪声底（2 样本推的 5%）下
+        的门槛**，本文件别处（:283、:324）是把它当历史在引用，而这一句当成了现值。
         """
         self.assertLess(G.MINIMAL_GPT_COMM_SHARE, G.gate_threshold())
 
     def test_the_model_also_says_the_gain_is_exactly_zero(self):
-        """用时间模型：那个配置的 `c/(f+b) ≈ 0.004`，远在 Eager 覆盖区内，增益恰好 0。"""
+        """用时间模型：那个配置的 `c/(f+b) ≈ 0.0102`，远在 Eager 覆盖区内，增益恰好 0。
+
+        ⚠️ **原来这里写的是 `≈ 0.004`，那是旧份额（0.78%）推出来的 0.0039**；现值是
+        `MINIMAL_GPT_RATIO_ESTIMATE = 0.0102`，由 2.0% 推出、和直接实测的 0.011 差 8%。
+        ⚠️ **而写成「0.004」让 `0.78`/`0.0039` 那套模式集扫不到它** —— 同一个数四舍五入过
+        就换了一种写法（4.7d）。
+        """
         for num_stages, num_microbatches in _sizes():
             gain, passes = G.gate_from_ratio(
                 num_stages, num_microbatches, G.MINIMAL_GPT_RATIO_ESTIMATE
