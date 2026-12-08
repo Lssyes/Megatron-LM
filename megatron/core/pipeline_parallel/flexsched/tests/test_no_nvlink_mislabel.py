@@ -22,7 +22,7 @@ docstring 里活了一天（监工 2026-12-08 自纠，标签从卡 008 传到 `
 / ``NV link`` / ``NV-Link`` / ``nv_link``），并连 ``NVSwitch`` 一起查 —— 同一个错换个器件
 名照样错。
 
-命中的**句子**必须带一个撤回/否认标记（"原来写"、"那是错的"、"别写成"、"不是 NVLink"
+命中的**句子**必须带一个撤回/否认/对比/指称的标记（"原来写"、"那是错的"、"别写成"、"不是 NVLink"
 ……）。带了就是历史记录，不带就是活的说法（**判的单位是句子不是行**，理由见 `judge`）。**不用文件白名单**：白名单会过期，而标记写在
 句子里，谁改了那句话就得自己处理它。
 
@@ -39,6 +39,7 @@ import re
 import unittest
 
 import flexsched
+from flexsched.tests import prose
 
 PACKAGE_DIR = pathlib.Path(flexsched.__file__).resolve().parent
 
@@ -63,9 +64,23 @@ MARKED = re.compile(
 #: 这种**活用**句不会被它放行。
 CONTRASTED = re.compile(r"和 ?nv[-_ ]?\w*[^。]{0,30}量级|差着[^。]{0,8}数量级", re.IGNORECASE)
 
-#: 句子的边界。判的单位是**句子不是行**——理由见下面 `judge` 的 docstring。
-SENTENCE = re.compile(r"[^。！？]+[。！？]?")
-
+#: 第四种**不是**活说法的形状：**指称**——说的是"NVLink 那道闸"、"NVLink 这个标签"，
+#: 即**谈论这个词本身**，不是拿它当链路的名字。
+#:
+#: ⚠️ **逼出这一条的是 `tests/test_comm_share_matches_its_constant.py`**：它的注释里写
+#: "这和 NVLink 那道闸按句子放行不矛盾"，被本闸报成活说法。兄弟那道闸（守的是"post 不花钱"
+#: 那句话）早就有同形的 `MENTIONED` 豁免 —— **同一个形状在第二道闸上又长了一次**，所以这里
+#: 也按形状给，而不是去改那句话迁就闸。
+#:
+#: ⚠️ **而写这段注释时又撞了兄弟那道闸一次**：原来写的是不带引号的那五个字，它判成了活断言。
+#: **那次我改的是自己的句子、没有放宽它的豁免** —— 它只认带引号的"提及"，而括号里不带引号的
+#: 一句照样能当断言用（"时长记 0（…）"）。**豁免放宽一寸，那道闸就守不住它那句话。**
+#:
+#: **收得紧**：只放行紧跟在词根后面的那几个指称词，所以"NVLink 上 0.27 ms 无所谓"照样判活。
+REFERRED = re.compile(
+    r"nv[-_ ]?link\s*(?:那道闸|这道闸|那道门|这道门|那个标签|这个标签|那个词|这个词)",
+    re.IGNORECASE,
+)
 
 def judge(text: str, is_python: bool) -> "list[tuple[int, str]]":
     """按**句子**判，返回 `[(行号, 句子)]` 里活的那些。
@@ -78,20 +93,20 @@ def judge(text: str, is_python: bool) -> "list[tuple[int, str]]":
     ⚠️ **而按句子判不是把门放松**：撤回标记必须落在**同一句**里。有人在一个长段落里先写
     "原来写 NVLink 那是错的"、后面又活用一次这个标签，**后面那一句自己过不了**。
 
-    归一化是**等长**的（换行和 `#` 都换成空格，不删字符），所以偏移量能直接换算回原文行号。
+    **切句子的那套在 `tests/prose.py` 里，不在这儿抄一份**（卡 012：手抄的谓词收成一个
+    有名字的定义）——那个模块也记着逼出它的三次教训。
     """
-    flat = text.replace("\n", " ")
-    if is_python:
-        flat = flat.replace("#", " ")
     live = []
-    for match in SENTENCE.finditer(flat):
-        sentence = match.group()
+    for line, sentence in prose.sentences(text, is_python):
         if not MISLABEL.search(sentence):
             continue
-        if MARKED.search(sentence) or CONTRASTED.search(sentence):
+        if (
+            MARKED.search(sentence)
+            or CONTRASTED.search(sentence)
+            or REFERRED.search(sentence)
+        ):
             continue
-        line = text.count("\n", 0, match.start()) + 1
-        live.append((line, " ".join(sentence.split())))
+        live.append((line, prose.squeeze(sentence)))
     return live
 
 
@@ -185,6 +200,11 @@ class NoLiveMislabelTest(unittest.TestCase):
                 "往返、数百 GB/s）差着三个数量级。"
             )
         )
+        # 指称：说的是闸和标签本身，不是拿它当链路的名字。
+        self.assertFalse(is_live("这和 NVLink 那道闸按句子放行不矛盾：那边判的是整句。"))
+        self.assertFalse(is_live("NVLink 这个标签从卡 008 一路传开。"))
+        # 而指称的豁免收得住：紧跟词根的指称词才放行。
+        self.assertTrue(is_live("NVLink 上这道闸拦不住 0.27 ms 的往返。"))
         # 对比的豁免要收得住：这一句在**活用**标签，只是顺手和别的东西比。
         self.assertTrue(is_live("NVLink 上很快，和以太网差不多，所以 0.27 ms 无所谓。"))
         # 而按句子判没把门放松：同一段里先撤回、后面又活用一次，后一句自己过不了。
